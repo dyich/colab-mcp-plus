@@ -21,7 +21,8 @@ import json
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
-from mcp_types import CallToolRequestParams, MCPError
+from mcp import MCPError
+from mcp_types import CallToolRequestParams
 import pytest
 import websockets
 
