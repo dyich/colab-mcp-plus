@@ -11,76 +11,38 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Modified for Colab MCP Plus in 2026.
+
+"""Colab MCP Plus stdio entry point."""
 
 import argparse
 import asyncio
-import datetime
 import logging
-import tempfile
-import sys
+from pathlib import Path
 
-from fastmcp import FastMCP
-from fastmcp.utilities import logging as fastmcp_logger
+from mcp import stdio_server
 
-from colab_mcp.session import ColabSessionProxy
-
-
-mcp = FastMCP(name="ColabMCP")
-
-
-def init_logger(logdir):
-    log_filename = datetime.datetime.now().strftime(
-        f"{logdir}/colab-mcp.%Y-%m-%d_%H-%M-%S.log"
-    )
-    logging.basicConfig(
-        format="%(asctime)s %(levelname)s:%(message)s",
-        datefmt="%m/%d/%Y %I:%M:%S %p",
-        filename=log_filename,
-        level=logging.INFO,  # Set the minimum logging level to capture
-    )
-    fastmcp_logger.get_logger("colab-mcp").info("logging to %s" % log_filename)
-
-
-def parse_args(v):
-    parser = argparse.ArgumentParser(
-        description="ColabMCP is an MCP server that lets you interact with Colab."
-    )
-    parser.add_argument(
-        "-l",
-        "--log",
-        help="if set, use this directory as a location for logfiles (if unset, will log to %s/colab-mcp-logs/)"
-        % tempfile.gettempdir(),
-        action="store",
-        default=tempfile.mkdtemp(prefix="colab-mcp-logs-"),
-    )
-    parser.add_argument(
-        "-p",
-        "--enable-proxy",
-        help="if set, enable the runtime proxy (enabled by default).",
-        action="store_true",
-        default=True,
-    )
-    return parser.parse_args(v)
+from .session import Bridge
 
 
 async def main_async():
-    args = parse_args(sys.argv[1:])
-    init_logger(args.log)
-
-    if args.enable_proxy:
-        logging.info("enabling session proxy tools")
-        session_mcp = ColabSessionProxy()
-        await session_mcp.start_proxy_server()
-        mcp.mount(session_mcp.proxy_server)
-        for middleware in session_mcp.middleware:
-            mcp.add_middleware(middleware)
-
-    try:
-        await mcp.run_async()
-
-    finally:
-        if args.enable_proxy:
-            await session_mcp.cleanup()
+    parser = argparse.ArgumentParser(description="Colab MCP Plus (stdio)")
+    parser.add_argument(
+        "-l", "--log", type=Path, help="Optional diagnostic log directory"
+    )
+    parser.add_argument(
+        "-p", "--enable-proxy", action="store_true", help=argparse.SUPPRESS
+    )
+    args = parser.parse_args()
+    if args.log:
+        args.log.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.WARNING,
+        filename=args.log / "colab-mcp-plus.log" if args.log else None,
+    )
+    async with Bridge() as bridge, stdio_server() as (reader, writer):
+        server = bridge.server
+        await server.run(reader, writer, server.create_initialization_options())
 
 
 def main() -> None:

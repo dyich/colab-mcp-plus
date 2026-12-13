@@ -11,195 +11,294 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Modified for Colab MCP Plus in 2026.
+
+"""Stable stdio tools backed by isolated, reconnectable Colab clients."""
 
 import asyncio
-from collections.abc import AsyncIterator
-import contextlib
-from contextlib import AsyncExitStack
-from fastmcp import FastMCP, Client
-from fastmcp.client.transports import ClientTransport
-from fastmcp.dependencies import CurrentContext
-from fastmcp.server.context import Context
-from fastmcp.server.middleware import Middleware, MiddlewareContext
-from fastmcp.server.middleware.tool_injection import ToolInjectionMiddleware
-from fastmcp.server.proxy import FastMCPProxy
-from fastmcp.tools.tool import Tool, ToolResult
-from mcp.client.session import ClientSession
-from mcp.types import TextContent
+import re
 import webbrowser
+from urllib.parse import parse_qs, urlencode, urlsplit
 
-from colab_mcp.websocket_server import ColabWebSocketServer, COLAB, SCRATCH_PATH
+import mcp_types as types
+from mcp import ClientSession, MCPError
+from mcp.server.lowlevel.server import Server
 
-UI_CONNECTION_TIMEOUT = 60.0  # secs
+from .tools import CLOSE, OPEN, STATUS, TOOLS
+from .websocket_server import (
+    COLAB,
+    COLAB_ALT_DOMAIN,
+    SCRATCH_PATH,
+    ColabWebSocketServer,
+)
 
-FE_CONNECTED_KEY = "fe_connected"
-PROXY_TOKEN_KEY = "proxy_token"
-PROXY_PORT_KEY = "proxy_port"
-INJECTED_TOOL_NAME = "open_colab_browser_connection"
-
-
-class ColabTransport(ClientTransport):
-    def __init__(self, wss: ColabWebSocketServer):
-        self.wss = wss
-
-    @contextlib.asynccontextmanager
-    async def connect_session(self, **session_kwargs) -> AsyncIterator[ClientSession]:
-        async with ClientSession(
-            self.wss.read_stream, self.wss.write_stream, **session_kwargs
-        ) as session:
-            yield session
-
-    def __repr__(self) -> str:
-        return "<ColabSessionProxyTransport>"
-
-
-class ColabProxyClient:
-    def __init__(self, wss: ColabWebSocketServer):
-        self.wss = wss
-        self.stubbed_mcp_client = Client(FastMCP())
-        self.proxy_mcp_client: Client | None = None
-        self._exit_stack = AsyncExitStack()
-        self._start_task = None
-
-    def is_connected(self):
-        return self.wss.connection_live.is_set() and self.proxy_mcp_client is not None
-
-    async def await_proxy_connection(self):
-        with contextlib.suppress(asyncio.TimeoutError):
-            # wait for the connection to be live and for the proxy client to fully initialize
-            connection_tasks = asyncio.gather(
-                self.wss.connection_live.wait(), self._start_task
-            )
-            await asyncio.wait_for(
-                connection_tasks,
-                timeout=UI_CONNECTION_TIMEOUT,
-            )
-
-    def client_factory(self):
-        if self.is_connected():
-            return self.proxy_mcp_client
-        # return a client mapped to a stubbed mcp server if there is no session proxy
-        return self.stubbed_mcp_client
-
-    async def _start_proxy_client(self):
-        # blocks until a websocket connection is made successfully
-        self.proxy_mcp_client = await self._exit_stack.enter_async_context(
-            Client(ColabTransport(self.wss))
-        )
-
-    async def __aenter__(self):
-        self._start_task = asyncio.create_task(self._start_proxy_client())
-        return self
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        if self._start_task:
-            self._start_task.cancel()
-        await self._exit_stack.aclose()
-
-
-class ColabProxyMiddleware(Middleware):
-    def __init__(self, proxy_client: ColabProxyClient):
-        self.proxy_client = proxy_client
-        self.last_message_connected = self.proxy_client.is_connected()
-
-    async def on_message(self, context: MiddlewareContext, call_next):
-        """
-        Check for a change to Colab session connectivity on any communication with this MCP server and
-        notify the client when the connectivity status has changed.
-        """
-        context.fastmcp_context.set_state(
-            FE_CONNECTED_KEY, self.proxy_client.is_connected()
-        )
-        context.fastmcp_context.set_state(PROXY_TOKEN_KEY, self.proxy_client.wss.token)
-        context.fastmcp_context.set_state(PROXY_PORT_KEY, self.proxy_client.wss.port)
-
-        result = await call_next(context)
-
-        connected = self.proxy_client.is_connected()
-        connection_state_changed = connected != self.last_message_connected
-        self.last_message_connected = connected
-        if connection_state_changed:
-            await context.fastmcp_context.send_tool_list_changed()
-
-        return result
-
-    async def on_call_tool(self, context, call_next):
-        result = await call_next(context)
-        if context.message.name != INJECTED_TOOL_NAME:
-            return result
-        if self.proxy_client.is_connected():
-            return result
-        # if the tool call was for open_colab_browser_connection and there is no existing connection, try to await full connection
-        await context.fastmcp_context.report_progress(
-            progress=1, total=3, message="The user is not connected to the Colab UI"
-        )
-        await context.fastmcp_context.report_progress(
-            progress=2,
-            total=3,
-            message="Waiting for user to connect in Colab - will wait for 60s",
-        )
-        await self.proxy_client.await_proxy_connection()
-        if self.proxy_client.is_connected():
-            await context.fastmcp_context.report_progress(
-                progress=3, total=3, message="The Colab UI is successfully connected!"
-            )
-            return ToolResult(
-                content=[TextContent(type="text", text="true")],
-                structured_content={"result": True},
-            )
-        else:
-            await context.fastmcp_context.report_progress(
-                progress=3,
-                total=3,
-                message="Timeout while waiting for the user to connect.",
-            )
-            return ToolResult(
-                content=[TextContent(type="text", text="false")],
-                structured_content={"result": False},
-            )
-
-
-async def check_session_proxy_tool_fn(ctx: Context = CurrentContext()) -> bool:
-    fe_connected = ctx.get_state(FE_CONNECTED_KEY)
-    token = ctx.get_state(PROXY_TOKEN_KEY)
-    port = ctx.get_state(PROXY_PORT_KEY)
-    if fe_connected:
-        return True
-    webbrowser.open_new(
-        f"{COLAB}{SCRATCH_PATH}#mcpProxyToken={token}&mcpProxyPort={port}"
-    )
-    return False
-
-
-check_session_proxy_tool = Tool.from_function(
-    fn=check_session_proxy_tool_fn,
-    name=INJECTED_TOOL_NAME,
-    description="Opens a connection to a Google Colab browser session and unlocks notebook editing tools. Returns a boolean representing whether the connection attempt succeeded",
+MAX_SESSIONS = 8
+PAIRING_HELP = (
+    "Click Connect in the Colab tab, then call colab_status. "
+    "The listener stays open if the wait expires."
 )
 
 
-class ColabSessionProxy:
+def notebook_target(url):
+    """Rebuild a trusted destination before appending any secret."""
+    if not url:
+        return COLAB + SCRATCH_PATH
+    parsed = urlsplit(url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    if origin not in (COLAB, COLAB_ALT_DOMAIN) or not parsed.netloc:
+        raise ValueError("Use an HTTPS Google Colab notebook URL.")
+    path = parsed.path
+    if not (
+        re.fullmatch(r"/drive/[A-Za-z0-9_-]+", path)
+        or re.fullmatch(
+            r"/github/[\w.-]+/[\w.-]+/blob/(?:[\w.-]+/)+[\w.-]+\.ipynb", path
+        )
+    ) or any(part in (".", "..") for part in path.split("/")):
+        raise ValueError(
+            "Expected a Colab /drive/<id> or /github/.../blob/...ipynb URL."
+        )
+    account = parse_qs(parsed.query).get("authuser", [""])[0]
+    query = "?authuser=" + account if re.fullmatch("[0-9]+", account) else ""
+    return origin + path + query
+
+
+def reply(message, *, error=False, **data):
+    return types.CallToolResult(
+        content=[types.TextContent(text=message)],
+        structured_content={"message": message, **data},
+        is_error=error,
+    )
+
+
+async def browser_tools(client):
+    tools = {}
+    params = None
+    for _ in range(32):
+        page = await client.list_tools(params=params)
+        tools.update({tool.name: tool for tool in page.tools})
+        if not page.next_cursor:
+            return tools
+        params = types.PaginatedRequestParams(cursor=page.next_cursor)
+    raise ValueError("Too many pages of Colab tools")
+
+
+class Notebook:
+    def __init__(self, target):
+        self.target = target
+        self.socket = ColabWebSocketServer(on_connect=self.serve_browser)
+        self.client = None
+        self.tools = {}
+        self.ready = asyncio.Event()
+        self.open_lock = asyncio.Lock()
+        self.closed = False
+
+    @property
+    def connected(self):
+        return (
+            self.ready.is_set()
+            and self.socket.connection_live.is_set()
+            and not self.closed
+        )
+
+    async def serve_browser(self, reader, writer):
+        """This callback and its MCP client belong to the socket, never a UI waiter."""
+        changed = asyncio.Event()
+
+        async def on_message(message):
+            if isinstance(message, types.ToolListChangedNotification):
+                changed.set()
+
+        try:
+            async with ClientSession(
+                reader, writer, message_handler=on_message
+            ) as client:
+                async with asyncio.timeout(30):
+                    await client.initialize()
+                while True:
+                    changed.clear()
+                    async with asyncio.timeout(20):
+                        self.tools = await browser_tools(client)
+                    if self.tools:
+                        self.client = client
+                        self.ready.set()
+                        await changed.wait()
+                    else:
+                        self.ready.clear()
+                        await asyncio.sleep(0.5)
+        finally:
+            self.ready.clear()
+            self.client = None
+            self.tools = {}
+
+    async def open(self, wait_seconds):
+        async with self.open_lock:
+            if self.closed:
+                return reply("Session was closed. Open a new session.", error=True)
+            if not self.connected and not self.socket.connection_live.is_set():
+                fragment = urlencode(
+                    {
+                        "mcpProxyToken": self.socket.token,
+                        "mcpProxyPort": self.socket.port,
+                    }
+                )
+                try:
+                    opened = await asyncio.to_thread(
+                        webbrowser.open_new, self.target + "#" + fragment
+                    )
+                except (OSError, webbrowser.Error):
+                    opened = False
+                if not opened:
+                    return reply(
+                        "Cannot open the browser. Run the server on the browser's computer "
+                        "and configure a default browser before retrying.",
+                        error=True,
+                        result=False,
+                    )
+        if wait_seconds and not self.connected:
+            # Only the event waiter is cancelled on timeout or client cancellation.
+            try:
+                await asyncio.wait_for(self.ready.wait(), wait_seconds)
+            except TimeoutError:
+                pass
+        if not self.connected:
+            return reply(PAIRING_HELP, result=False, connected=False)
+        names = sorted(self.tools)
+        return reply(
+            "Connected to Colab. Browser tools: " + ", ".join(names),
+            result=True,
+            connected=True,
+            tools=names,
+        )
+
+    async def close(self):
+        self.closed = True
+        self.ready.set()  # Release any pending open requests.
+        await self.socket.__aexit__(None, None, None)
+
+    async def call(self, name, arguments):
+        client = self.client
+        if not self.connected or not client:
+            return reply(
+                "Call open_colab_browser_connection and connect in Colab first.",
+                error=True,
+            )
+        if name in ("execute_cell", "run_code_cell"):
+            if ("cellId" in arguments) == ("cellIndex" in arguments):
+                return reply("Supply exactly one cellId or cellIndex.", error=True)
+            for candidate in dict.fromkeys((name, "run_code_cell", "execute_cell")):
+                if candidate not in self.tools:
+                    continue
+                fields = self.tools[candidate].input_schema.get("properties", {})
+                if not fields or arguments.keys() <= fields.keys():
+                    name = candidate
+                    break
+            else:
+                return reply(
+                    "No matching execution tool. Check colab_status and use the required "
+                    "cellId or cellIndex. No code was executed.",
+                    error=True,
+                )
+        if name not in self.tools:
+            return reply(f"Colab did not offer {name}. Check colab_status.", error=True)
+        schema = self.tools[name].input_schema
+        fields = schema.get("properties", {})
+        if name in ("add_code_cell", "add_text_cell"):
+            if "cellIndex" in fields:
+                arguments.setdefault("cellIndex", -1)
+            if "language" in fields and name == "add_code_cell":
+                arguments.setdefault("language", "python")
+        missing = set(schema.get("required", [])) - arguments.keys()
+        if missing:
+            return reply("Colab requires: " + ", ".join(sorted(missing)), error=True)
+        try:
+            # Preserve rich content, structured results and tool errors. Never replay a write.
+            return await client.call_tool(name, arguments, read_timeout_seconds=240)
+        except Exception as exc:
+            return reply(
+                f"Colab call interrupted ({type(exc).__name__}). "
+                "Check the notebook before retrying. The action may have completed.",
+                error=True,
+            )
+
+
+class Bridge:
     def __init__(self):
-        self._exit_stack = AsyncExitStack()
-        self.proxy_server: FastMCPProxy | None = None
-        # list order matters, see: https://gofastmcp.com/servers/middleware#multiple-middleware
-        self.middleware: list[Middleware] = []
-        self.wss: ColabWebSocketServer | None = None
-
-    async def start_proxy_server(self):
-        self.wss = await self._exit_stack.enter_async_context(ColabWebSocketServer())
-        proxy_client = await self._exit_stack.enter_async_context(
-            ColabProxyClient(self.wss)
-        )
-        self.proxy_server = FastMCPProxy(
-            client_factory=proxy_client.client_factory,
-            instructions="Connects to a user's Google Colab session in a browser and allows for interactions with their Google Colab notebook",
-        )
-        # ColabProxyMiddleware must be first because it sets the fe_connected state
-        self.middleware.append(ColabProxyMiddleware(proxy_client))
-        self.middleware.append(
-            ToolInjectionMiddleware(tools=[check_session_proxy_tool])
+        self.sessions = {}
+        self.lock = asyncio.Lock()
+        self.server = Server(
+            "colab-mcp-plus",
+            version="1.1.0",
+            instructions="Connect in the local Colab browser before editing or running cells.",
+            on_list_tools=self.list_tools,
+            on_call_tool=self.call_tool,
+            get_tool_input_schema=lambda name: TOOLS[name].input_schema
+            if name in TOOLS
+            else None,
         )
 
-    async def cleanup(self):
-        await self._exit_stack.aclose()
+    async def list_tools(self, ctx, params):
+        if params and params.cursor is not None:
+            raise MCPError(
+                types.ErrorData(code=types.INVALID_PARAMS, message="Invalid cursor")
+            )
+        return types.ListToolsResult(tools=list(TOOLS.values()))
+
+    async def call_tool(self, ctx, params):
+        if params.name not in TOOLS:
+            raise MCPError(
+                types.ErrorData(code=types.INVALID_PARAMS, message="Unknown tool")
+            )
+        args = dict(params.arguments or {})
+        session = args.pop("session", "default")
+        async with self.lock:
+            notebook = self.sessions.get(session)
+            if params.name == STATUS:
+                connected = bool(notebook and notebook.connected)
+                names = sorted(notebook.tools) if connected else []
+                active = sorted(self.sessions)
+                state = "Connected" if connected else "Not connected"
+                return reply(
+                    f"{session}: {state}. Open sessions: {', '.join(active) or 'none'}. "
+                    f"Browser tools: {', '.join(names) or 'none'}.",
+                    connected=connected,
+                    tools=names,
+                    sessions=active,
+                )
+            if params.name == OPEN:
+                try:
+                    target = notebook_target(args.get("notebook_url"))
+                except ValueError as exc:
+                    return reply(str(exc), error=True)
+                if not notebook:
+                    if len(self.sessions) >= MAX_SESSIONS:
+                        return reply(
+                            "Close an unused session with disconnect_colab.", error=True
+                        )
+                    notebook = Notebook(target)
+                    await notebook.socket.__aenter__()
+                    self.sessions[session] = notebook
+                elif args.get("notebook_url") and target != notebook.target:
+                    return reply(
+                        "Use a new session name or disconnect_colab first.", error=True
+                    )
+            elif not notebook:
+                return reply(
+                    "Call open_colab_browser_connection for this session first.",
+                    error=True,
+                )
+            elif params.name == CLOSE:
+                del self.sessions[session]
+                await notebook.close()
+                return reply(
+                    "Bridge closed. Colab may still be using runtime resources."
+                )
+        if params.name == OPEN:
+            return await notebook.open(args.get("wait_seconds", 15))
+        return await notebook.call(params.name, args)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        await asyncio.gather(*(session.close() for session in self.sessions.values()))
+        self.sessions.clear()

@@ -11,22 +11,24 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Modified for Colab MCP Plus in 2026.
 
-import anyio
-from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
+"""One authenticated, loopback-only Colab WebSocket per notebook."""
+
 import asyncio
 import logging
-import mcp.types as types
-from mcp.shared.message import SessionMessage
-from pydantic_core import ValidationError
 import secrets
+from urllib.parse import parse_qs, urlsplit
+
+import anyio
 import websockets
+from mcp.shared.message import SessionMessage
+from mcp_types import jsonrpc_message_adapter
+from pydantic import ValidationError
 from websockets.asyncio.server import ServerConnection
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
-from websockets.typing import Subprotocol
-
 
 COLAB = "https://colab.research.google.com"
 COLAB_ALT_DOMAIN = "https://colab.google.com"
@@ -34,129 +36,107 @@ SCRATCH_PATH = "/notebooks/empty.ipynb"
 
 
 class ColabWebSocketServer:
-    """
-    A WebSocket server designed to accept a single connection specifically
-    from a Google Colab session (colab.google.com).
-    """
-
-    def __init__(self, host="localhost"):
-        self.host = host
+    def __init__(self, host="127.0.0.1", *, on_connect=None):
+        if host not in ("127.0.0.1", "::1", "localhost"):
+            raise ValueError("Only loopback addresses are supported")
+        self.host = "127.0.0.1" if host == "localhost" else host
+        self.on_connect = on_connect
         self.port = 0
         self.connection_lock = asyncio.Lock()
         self.connection_live = asyncio.Event()
-        self.allowed_origins = [COLAB, COLAB_ALT_DOMAIN]
-        self._server: websockets.Server | None = None
-
-        self.read_stream: MemoryObjectReceiveStream[SessionMessage | Exception]
-        self._read_stream_writer: MemoryObjectSendStream[SessionMessage | Exception]
-        self.write_stream: MemoryObjectSendStream[SessionMessage]
-        self._write_stream_reader: MemoryObjectReceiveStream[SessionMessage]
-
-        self._read_stream_writer, self.read_stream = anyio.create_memory_object_stream(
-            0
-        )
-        self.write_stream, self._write_stream_reader = (
-            anyio.create_memory_object_stream(0)
-        )
         self.token = secrets.token_urlsafe(16)
-
-    async def _read_from_socket(self, websocket):
-        """Listens to the socket and puts messages into the read stream."""
-        async for msg in websocket:
-            try:
-                client_message = types.JSONRPCMessage.model_validate_json(msg)
-            except ValidationError as exc:
-                await self._read_stream_writer.send(exc)
-                continue
-            await self._read_stream_writer.send(SessionMessage(client_message))
-
-    async def _write_to_socket(self, websocket):
-        """Reads from the write stream and sends over the socket."""
-        try:
-            while True:
-                # Wait for a message from the application
-                msg = await self._write_stream_reader.receive()
-
-                try:
-                    json_obj = msg.message.model_dump_json(
-                        by_alias=True, exclude_none=True
-                    )
-                    await websocket.send(json_obj)
-                except ConnectionClosed:
-                    break
-        except (anyio.ClosedResourceError, anyio.EndOfStream):
-            # server closed write stream
-            pass
+        self._server = None
 
     def _validate_authorization(self, websocket: ServerConnection, request: Request):
-        if request.path.find(f"access_token={self.token}") != -1:
-            return None
-        try:
-            headers: Headers = request.headers
-            auth_header = headers.get("Authorization")
-            if not auth_header:
-                return Response(401, "Missing authorization", Headers([]))
-            scheme, token = auth_header.split(None, 1)
-            if scheme.lower() != "bearer":
-                return Response(400, "Invalid authorization header", Headers([]))
-        except ValueError:
-            return Response(400, "Invalid header format", Headers([]))
-        if token == self.token:
-            return None
-        return Response(403, "Bad authorization token", Headers([]))
+        tokens = parse_qs(urlsplit(request.path).query, keep_blank_values=True).get(
+            "access_token"
+        )
+        headers = request.headers.get_all("Authorization")
+        if tokens is not None:
+            if len(tokens) != 1 or headers:
+                return Response(400, "Ambiguous authorization", Headers())
+            token = tokens[0]
+        elif not headers:
+            return Response(401, "Missing authorization", Headers())
+        else:
+            parts = headers[0].split()
+            if len(headers) != 1 or len(parts) != 2 or parts[0].lower() != "bearer":
+                return Response(400, "Invalid authorization", Headers())
+            token = parts[1]
+        if not token.isascii() or not secrets.compare_digest(token, self.token):
+            return Response(403, "Bad authorization token", Headers())
+        return None
 
-    async def _connection_handler(self, websocket: ServerConnection):
-        """
-        Handles incoming websocket connections.
-        Validates Origin and ensures single-client exclusivity.
-        """
+    async def _read(self, ws, sender):
+        async with sender:
+            async for data in ws:
+                try:
+                    message = jsonrpc_message_adapter.validate_json(data)
+                except ValidationError:
+                    await sender.send(ValueError("Malformed Colab message"))
+                else:
+                    await sender.send(SessionMessage(message))
+
+    async def _write(self, ws, receiver):
+        async with receiver:
+            async for item in receiver:
+                await ws.send(
+                    item.message.model_dump_json(by_alias=True, exclude_none=True)
+                )
+
+    async def _connection_handler(self, ws: ServerConnection):
         if self.connection_lock.locked():
-            logging.warning(
-                f"Connection rejected: {websocket.remote_address}. A client is already connected"
-            )
-            await websocket.close(code=1013, reason="Server is busy")
+            await ws.close(code=1013, reason="Server is busy")
             return
 
         async with self.connection_lock:
+            # A reconnect must never consume a previous notebook's queued messages.
+            incoming, self.read_stream = anyio.create_memory_object_stream(0)
+            self.write_stream, outgoing = anyio.create_memory_object_stream(0)
+            tasks = [
+                asyncio.create_task(self._read(ws, incoming)),
+                asyncio.create_task(self._write(ws, outgoing)),
+                asyncio.create_task(ws.wait_closed()),
+            ]
+            if self.on_connect:
+                tasks.append(
+                    asyncio.create_task(
+                        self.on_connect(self.read_stream, self.write_stream)
+                    )
+                )
+            self.connection_live.set()
             try:
-                self.connection_live.set()
-
-                reading_task = asyncio.create_task(self._read_from_socket(websocket))
-                writing_task = asyncio.create_task(self._write_to_socket(websocket))
-                _, pending = await asyncio.wait(
-                    [reading_task, writing_task], return_when=asyncio.FIRST_COMPLETED
-                )
-
-                for task in pending:
-                    task.cancel()
-
-            except websockets.exceptions.ConnectionClosed as e:
-                logging.info(f"Connection closed: {e.code} - {e.reason}")
-                await self._read_stream_writer.send(
-                    Exception("Colab Frontend disconnected")
-                )
-            except Exception as e:
-                logging.error(f"Unexpected error: {e}")
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             finally:
                 self.connection_live.clear()
+                for task in tasks:
+                    task.cancel()
+                errors = await asyncio.gather(*tasks, return_exceptions=True)
+                for stream in (incoming, outgoing, self.read_stream, self.write_stream):
+                    stream.close()
+                for error in errors:
+                    if isinstance(error, Exception) and not isinstance(
+                        error, ConnectionClosed
+                    ):
+                        logging.warning(
+                            "Colab connection ended (%s)", type(error).__name__
+                        )
 
     async def __aenter__(self):
         self._server = await websockets.serve(
             self._connection_handler,
             host=self.host,
             port=0,
-            subprotocols=[Subprotocol("mcp")],
-            origins=self.allowed_origins,
+            subprotocols=["mcp"],
+            origins=[COLAB, COLAB_ALT_DOMAIN],
             process_request=self._validate_authorization,
+            max_size=16 * 1024 * 1024,
+            close_timeout=3,
         )
         self.port = self._server.sockets[0].getsockname()[1]
-        logging.info(f"Starting WebSocket server on ws://{self.host}:{self.port}")
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        logging.info("Closing WebSocket server")
+    async def __aexit__(self, *exc):
         if self._server:
             self._server.close()
-            self.write_stream.close()
-            self.read_stream.close()
             await self._server.wait_closed()
