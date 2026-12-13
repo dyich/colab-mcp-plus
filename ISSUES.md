@@ -1,6 +1,6 @@
 # Upstream issue review
 
-This community fork starts at [googlecolab/colab-mcp b9ab389](https://github.com/googlecolab/colab-mcp/tree/b9ab3899e0f1fa493390b1fd6d54aa2e464ecdf1). Scope is local stdio with Codex, Claude Code and Antigravity. Changes here do not close issues upstream.
+Colab MCP Plus is based on [googlecolab/colab-mcp b9ab389](https://github.com/googlecolab/colab-mcp/tree/b9ab3899e0f1fa493390b1fd6d54aa2e464ecdf1). Scope is local stdio with Codex, Claude Code and Antigravity. Changes here do not close issues upstream.
 
 ## Changes and reproduction checklist
 
@@ -16,7 +16,7 @@ This community fork starts at [googlecolab/colab-mcp b9ab389](https://github.com
 
 ## Implementation notes
 
-The fork replaces the FastMCP proxy middleware with the official MCP Python SDK 2.x. The stdio server has a fixed tool catalog. Each named browser bridge has a different token, loopback port and MCP session. A UI wait observes a readiness event without owning the connection task. Browser pairing requires initialization and a nonempty tool list. Reconnecting creates new streams.
+Colab MCP Plus replaces the FastMCP proxy middleware with the official MCP Python SDK 2.x. The stdio server has a fixed tool catalog. Each named browser bridge has a different token, loopback port and MCP session. A UI wait observes a readiness event without owning the connection task. Browser pairing requires initialization and a nonempty tool list. Reconnecting creates new streams.
 
 See [stdio tests](tests/stdio_test.py), [pairing and forwarding tests](tests/session_test.py) and [socket tests](tests/websocket_server_test.py). These are simulated peers. The modern discovery tests cover the reported failures, not a certification of every MCP method. The live client checklist is in the [README](README.md#try-it).
 
@@ -35,7 +35,7 @@ See [stdio tests](tests/stdio_test.py), [pairing and forwarding tests](tests/ses
   ```
 
   No autonomous runtime or local filesystem control is implemented.
-- [#45](https://github.com/googlecolab/colab-mcp/issues/45) and [#79](https://github.com/googlecolab/colab-mcp/issues/79) concern Gemini CLI and its approval policy. This fork targets the three clients above and preserves user approval controls.
+- [#45](https://github.com/googlecolab/colab-mcp/issues/45) and [#79](https://github.com/googlecolab/colab-mcp/issues/79) concern Gemini CLI and its approval policy. Colab MCP Plus targets the three clients above and preserves user approval controls.
 - [#108](https://github.com/googlecolab/colab-mcp/issues/108) asks about project maintenance. See this repository's own history for activity.
 - [#87](https://github.com/googlecolab/colab-mcp/issues/87), [#89](https://github.com/googlecolab/colab-mcp/issues/89), [#106](https://github.com/googlecolab/colab-mcp/issues/106), [#107](https://github.com/googlecolab/colab-mcp/issues/107), [#111](https://github.com/googlecolab/colab-mcp/issues/111), [#112](https://github.com/googlecolab/colab-mcp/issues/112), [#113](https://github.com/googlecolab/colab-mcp/issues/113), [#114](https://github.com/googlecolab/colab-mcp/issues/114), [#117](https://github.com/googlecolab/colab-mcp/issues/117), [#118](https://github.com/googlecolab/colab-mcp/issues/118) and [#119](https://github.com/googlecolab/colab-mcp/issues/119) lack a reproducible server issue or contain unrelated material.
 

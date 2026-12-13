@@ -9,7 +9,9 @@ Open a Google Colab notebook in your browser, approve the connection, then ask y
 
 用 AI 助手新建、编辑和运行 Colab 笔记本。默认打开普通笔记本，可在 Colab 中保存到 Google Drive，下次凭链接继续编辑。[直接查看中文教程 →](#中文快速开始)
 
-This community fork of [googlecolab/colab-mcp](https://github.com/googlecolab/colab-mcp/tree/b9ab3899e0f1fa493390b1fd6d54aa2e464ecdf1) is independently maintained. Google does not maintain this fork.
+**Project origin.** [dyich](https://github.com/dyich) independently maintains Colab MCP Plus, an unofficial MCP server for Google Colab. It is based on [googlecolab/colab-mcp at b9ab389](https://github.com/googlecolab/colab-mcp/tree/b9ab3899e0f1fa493390b1fd6d54aa2e464ecdf1) under the [Apache License 2.0](LICENSE). This project is independent of Google and has no Google endorsement.
+
+**Modifications.** The Colab MCP Plus maintainers revised this README, packaging, dependencies, browser pairing, notebook selection, tool discovery and tests. The original copyright and attribution notices are retained. [Review the changes](ISSUES.md)
 
 | Client | Setup | Test coverage |
 | --- | --- | --- |
@@ -82,7 +84,9 @@ Keep existing servers. If upgrading from `uvx`, replace the old Colab command, c
 
 ### Codex
 
-Add or update this section in `~/.codex/config.toml` (Windows `%USERPROFILE%\.codex\config.toml`). In the CLI, run `/mcp` to check the server. [Codex MCP guide](https://developers.openai.com/codex/mcp/)
+**Desktop app.** Add a new MCP server, choose **STDIO**, name it `colab_plus` and enter the full executable path in **Command**. Leave arguments and environment variables empty. Save and restart. Choose one setup method per server.
+
+**Configuration file.** Add or update this section in `~/.codex/config.toml` (Windows `%USERPROFILE%\.codex\config.toml`). In the CLI, run `/mcp` to check the server. [Codex MCP guide](https://developers.openai.com/codex/mcp/)
 
 ```toml
 [mcp_servers.colab_plus]
@@ -222,7 +226,9 @@ Saved notebooks remain in Google Drive.
 
 [安装](#安装一次) · [配置客户端](#配置客户端) · [新建与保存](#新建与保存) · [继续编辑](#继续编辑已有笔记本) · [排查问题](#常见问题) · [更新与卸载](#更新与卸载) · [English](#install-once)
 
-Colab MCP Plus 是 [Google Colab MCP](https://github.com/googlecolab/colab-mcp) 的非官方社区分支。助手可以在你确认连接后读取、编辑和运行笔记本单元格。新会话默认打开普通笔记本，需要临时草稿时才选择 Scratchpad。
+Colab MCP Plus 由 [dyich](https://github.com/dyich) 独立维护，基于 [googlecolab/colab-mcp 的 b9ab389 版本](https://github.com/googlecolab/colab-mcp/tree/b9ab3899e0f1fa493390b1fd6d54aa2e464ecdf1) 开发，沿用 [Apache License 2.0](LICENSE) 并保留原有版权和署名。本项目未经 Google 官方背书。维护者改写了本说明，调整了打包方式、依赖、浏览器配对、笔记本选择、工具发现和测试。
+
+助手可以在你确认连接后读取、编辑和运行笔记本单元格。新会话默认打开普通笔记本，需要临时草稿时才选择 Scratchpad。
 
 **验证范围**　自动化测试模拟了 Codex、Claude Code 和 Antigravity 的协议请求以及 Colab 标签页。Claude Desktop 提供试用配置。测试没有启动这四个客户端，也没有登录 Google 账号验证云端保存。
 
@@ -294,7 +300,9 @@ echo "$exe"
 
 #### 配置 Codex
 
-打开 `~/.codex/config.toml`。Windows 可按 `Win + R`，输入 `notepad "%USERPROFILE%\.codex\config.toml"`。添加或更新下列配置。使用 Codex CLI 时可输入 `/mcp` 查看状态。[官方说明](https://developers.openai.com/codex/mcp/)
+**桌面应用**　在 MCP 列表中添加新服务，选择 **STDIO**，名称填 `colab_plus`，命令填上面查到的启动程序完整路径。参数和环境变量留空。保存并重启。两种配置方式选一种即可。
+
+**配置文件**　打开 `~/.codex/config.toml`。Windows 可按 `Win + R`，输入 `notepad "%USERPROFILE%\.codex\config.toml"`。添加或更新下列配置。使用 Codex CLI 时可输入 `/mcp` 查看状态。[官方说明](https://developers.openai.com/codex/mcp/)
 
 ```toml
 [mcp_servers.colab_plus]
