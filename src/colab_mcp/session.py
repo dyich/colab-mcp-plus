@@ -238,16 +238,12 @@ class Bridge:
 
     async def list_tools(self, ctx, params):
         if params and params.cursor is not None:
-            raise MCPError(
-                types.ErrorData(code=types.INVALID_PARAMS, message="Invalid cursor")
-            )
+            raise MCPError(code=types.INVALID_PARAMS, message="Invalid cursor")
         return types.ListToolsResult(tools=list(TOOLS.values()))
 
     async def call_tool(self, ctx, params):
         if params.name not in TOOLS:
-            raise MCPError(
-                types.ErrorData(code=types.INVALID_PARAMS, message="Unknown tool")
-            )
+            raise MCPError(code=types.INVALID_PARAMS, message="Unknown tool")
         args = dict(params.arguments or {})
         session = args.pop("session", "default")
         async with self.lock:

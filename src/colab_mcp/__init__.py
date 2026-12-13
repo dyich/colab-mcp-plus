@@ -20,9 +20,55 @@ import asyncio
 import logging
 from pathlib import Path
 
+from anyio.abc import ObjectReceiveStream
 from mcp import stdio_server
+from mcp.shared.message import SessionMessage
+from mcp_types import (
+    CLIENT_CAPABILITIES_META_KEY,
+    PROTOCOL_VERSION_META_KEY,
+    JSONRPCRequest,
+)
 
 from .session import Bridge
+
+
+class StdioRequests(ObjectReceiveStream):
+    """Supply defaults for clients that start with a bare discovery request.
+
+    SDK 2.3 chooses the protocol era from the first request's version key.
+    Keep initialize-first sessions and explicit version choices intact.
+    """
+
+    def __init__(self, source):
+        self.source = source
+        self.modern = None
+
+    async def receive(self):
+        item = await self.source.receive()
+        if not isinstance(item, SessionMessage) or not isinstance(
+            item.message, JSONRPCRequest
+        ):
+            return item
+        request = item.message
+        params = request.params or {}
+        meta = params.get("_meta", {})
+        if not isinstance(meta, dict):
+            return item
+        if self.modern is None:
+            self.modern = request.method != "initialize" and (
+                PROTOCOL_VERSION_META_KEY in meta
+                or request.method in ("server/discover", "tools/list")
+            )
+        if self.modern and request.method != "initialize":
+            defaults = {
+                PROTOCOL_VERSION_META_KEY: "2026-07-28",
+                CLIENT_CAPABILITIES_META_KEY: {},
+            }
+            request.params = {**params, "_meta": {**defaults, **meta}}
+        return item
+
+    async def aclose(self):
+        await self.source.aclose()
 
 
 async def main_async():
@@ -42,7 +88,9 @@ async def main_async():
     )
     async with Bridge() as bridge, stdio_server() as (reader, writer):
         server = bridge.server
-        await server.run(reader, writer, server.create_initialization_options())
+        await server.run(
+            StdioRequests(reader), writer, server.create_initialization_options()
+        )
 
 
 def main() -> None:
