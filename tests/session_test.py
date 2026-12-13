@@ -11,256 +11,251 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Modified for Colab MCP Plus in 2026.
+
+"""End-to-end browser transport tests using a small Colab protocol peer."""
 
 import asyncio
-from colab_mcp import session
-from fastmcp.server.middleware import MiddlewareContext
+from contextlib import asynccontextmanager
+import json
+from unittest.mock import Mock
+from urllib.parse import parse_qs, urlsplit
+
+from mcp_types import CallToolRequestParams, MCPError
 import pytest
-from unittest.mock import patch, AsyncMock, Mock
+import websockets
 
+from colab_mcp.session import Bridge, notebook_target
+from colab_mcp.tools import OPEN, STATUS, CLOSE
+from colab_mcp.websocket_server import COLAB, SCRATCH_PATH
 
-@pytest.fixture(autouse=True)
-def mock_webbrowser(monkeypatch):
-    import webbrowser
-
-    mock_open = Mock()
-    monkeypatch.setattr(webbrowser, "open_new", mock_open)
-    return mock_open
+pytestmark = pytest.mark.asyncio
 
 
 @pytest.fixture
-def mock_wss():
-    """Provides a mock ColabWebSocketServer instance."""
-    return MockColabWebSocketServer()
+def browser(monkeypatch):
+    opened = Mock(return_value=True)
+    monkeypatch.setattr("webbrowser.open_new", opened)
+    return opened
 
 
-class MockColabWebSocketServer:
-    def __init__(self):
-        self.connection_live = asyncio.Event()
-        self.read_stream = AsyncMock()
-        self.write_stream = AsyncMock()
-        self.token = "test-token"
-        self.port = 1234
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        pass
+async def call(bridge, name, **kwargs):
+    return await bridge.call_tool(
+        None, CallToolRequestParams(name=name, arguments=kwargs)
+    )
 
 
-@pytest.fixture
-def mock_proxy_client(mock_wss):
-    client = Mock(spec=session.ColabProxyClient)
-    client.wss = mock_wss
-    client.is_connected.return_value = False
-    return client
+async def respond(ws, request, result):
+    await ws.send(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}))
 
 
-class TestColabProxyMiddleware:
-    @pytest.mark.asyncio
-    async def test_connection_live(self, mock_proxy_client):
-        """Tests connection state change from disconnected to connected."""
-        middleware = session.ColabProxyMiddleware(mock_proxy_client)
-        mock_proxy_client.is_connected.return_value = True
-        context = Mock(spec=MiddlewareContext)
-        context.fastmcp_context.set_state = Mock()
-        context.fastmcp_context.send_tool_list_changed = AsyncMock()
-        call_next = AsyncMock()
-
-        await middleware.on_message(context, call_next)
-
-        call_next.assert_called_once_with(context)
-        context.fastmcp_context.set_state.assert_any_call("fe_connected", True)
-        context.fastmcp_context.set_state.assert_any_call("proxy_token", "test-token")
-        context.fastmcp_context.set_state.assert_any_call("proxy_port", 1234)
-        assert middleware.last_message_connected is True
-        context.fastmcp_context.send_tool_list_changed.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_connection_not_live(self, mock_proxy_client):
-        """Tests connection state change from connected to disconnected."""
-        mock_proxy_client.is_connected.return_value = True
-        middleware = session.ColabProxyMiddleware(mock_proxy_client)
-        mock_proxy_client.is_connected.return_value = False
-        context = Mock(spec=MiddlewareContext)
-        context.fastmcp_context.set_state = Mock()
-        context.fastmcp_context.send_tool_list_changed = AsyncMock()
-        call_next = AsyncMock()
-
-        await middleware.on_message(context, call_next)
-
-        call_next.assert_called_once_with(context)
-        context.fastmcp_context.set_state.assert_any_call("fe_connected", False)
-        assert middleware.last_message_connected is False
-        context.fastmcp_context.send_tool_list_changed.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_no_connection_change(self, mock_proxy_client):
-        """Tests no connection state change."""
-        mock_proxy_client.is_connected.return_value = True
-        middleware = session.ColabProxyMiddleware(mock_proxy_client)
-        context = Mock(spec=MiddlewareContext)
-        context.fastmcp_context.set_state = Mock()
-        context.fastmcp_context.send_tool_list_changed = AsyncMock()
-        call_next = AsyncMock()
-
-        await middleware.on_message(context, call_next)
-
-        call_next.assert_called_once_with(context)
-        context.fastmcp_context.set_state.assert_any_call("fe_connected", True)
-        assert middleware.last_message_connected is True
-        context.fastmcp_context.send_tool_list_changed.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_on_call_tool_await_connection(self, mock_proxy_client):
-        middleware = session.ColabProxyMiddleware(mock_proxy_client)
-        context = Mock()
-        context.fastmcp_context.report_progress = AsyncMock()
-        context.message.name = session.INJECTED_TOOL_NAME
-        mock_proxy_client.is_connected.side_effect = [False, True]
-        mock_proxy_client.await_proxy_connection = AsyncMock()
-        call_next = AsyncMock()
-
-        result = await middleware.on_call_tool(context, call_next)
-
-        mock_proxy_client.await_proxy_connection.assert_called_once()
-        context.fastmcp_context.report_progress.assert_called()
-        assert result.structured_content == {"result": True}
-
-    @pytest.mark.asyncio
-    async def test_on_call_tool_timeout(self, mock_proxy_client):
-        middleware = session.ColabProxyMiddleware(mock_proxy_client)
-        context = Mock()
-        context.fastmcp_context.report_progress = AsyncMock()
-        context.message.name = session.INJECTED_TOOL_NAME
-        mock_proxy_client.is_connected.return_value = False
-        mock_proxy_client.await_proxy_connection = AsyncMock()
-        call_next = AsyncMock()
-
-        result = await middleware.on_call_tool(context, call_next)
-
-        mock_proxy_client.await_proxy_connection.assert_called_once()
-        assert result.structured_content == {"result": False}
+async def read(ws, method):
+    request = json.loads(await asyncio.wait_for(ws.recv(), 5))
+    assert request["method"] == method
+    return request
 
 
-class TestCheckSessionProxyToolFn:
-    @pytest.mark.asyncio
-    async def test_connected(self):
-        ctx = Mock()
-        ctx.get_state.side_effect = (
-            lambda k: True if k == session.FE_CONNECTED_KEY else None
+def tool(name, *keys):
+    return {
+        "name": name,
+        "inputSchema": {
+            "type": "object",
+            "properties": {key: {"type": "string"} for key in keys},
+            "required": list(keys),
+        },
+    }
+
+
+@asynccontextmanager
+async def tab(notebook, *, delayed=False, legacy=False):
+    socket = notebook.socket
+    async with websockets.connect(
+        f"ws://127.0.0.1:{socket.port}?access_token={socket.token}",
+        origin=COLAB,
+        subprotocols=["mcp"],
+        proxy=None,
+    ) as ws:
+        init = await read(ws, "initialize")
+        await respond(
+            ws,
+            init,
+            {
+                "protocolVersion": "2025-11-25",
+                "serverInfo": {"name": "colab-test", "version": "1"},
+                "capabilities": {"tools": {}},
+            },
         )
-        assert await session.check_session_proxy_tool_fn(ctx) is True
-
-    @pytest.mark.asyncio
-    async def test_disconnected(self, mock_webbrowser):
-        ctx = Mock()
-
-        def get_state(k):
-            if k == session.FE_CONNECTED_KEY:
-                return False
-            if k == session.PROXY_TOKEN_KEY:
-                return "test-token"
-            if k == session.PROXY_PORT_KEY:
-                return 1234
-            return None
-
-        ctx.get_state.side_effect = get_state
-        assert await session.check_session_proxy_tool_fn(ctx) is False
-        mock_webbrowser.assert_called_once()
-        args, _ = mock_webbrowser.call_args
-        assert "mcpProxyToken=test-token" in args[0]
-        assert "mcpProxyPort=1234" in args[0]
-
-
-class TestColabProxyClient:
-    def test_is_connected(self, mock_wss):
-        client = session.ColabProxyClient(mock_wss)
-        assert client.is_connected() is False
-        mock_wss.connection_live.set()
-        assert client.is_connected() is False
-        client.proxy_mcp_client = Mock()
-        assert client.is_connected() is True
-
-    def test_client_factory_connection_live(self, mock_wss):
-        mock_wss.connection_live.set()
-        client = session.ColabProxyClient(mock_wss)
-        client.proxy_mcp_client = Mock()
-
-        assert client.client_factory() is client.proxy_mcp_client
-
-    def test_client_factory_connection_not_live(self, mock_wss):
-        client = session.ColabProxyClient(mock_wss)
-        assert client.client_factory() is client.stubbed_mcp_client
-
-    @pytest.mark.asyncio
-    async def test_await_proxy_connection(self, mock_wss):
-        client = session.ColabProxyClient(mock_wss)
-        client._start_task = asyncio.create_task(asyncio.sleep(0.01))
-        mock_wss.connection_live.set()
-        with patch("colab_mcp.session.UI_CONNECTION_TIMEOUT", 0.1):
-            await client.await_proxy_connection()
-        await client._start_task
-
-    @pytest.mark.asyncio
-    @patch("colab_mcp.session.Client")
-    @patch("colab_mcp.session.ColabTransport", spec=session.ColabTransport)
-    async def test_start_proxy_client(
-        self, mock_colab_transport, mock_client, mock_wss
-    ):
-        mock_client.return_value.__aenter__ = AsyncMock()
-        client = session.ColabProxyClient(mock_wss)
-        mock_wss.connection_live.set()
-        async with client:
-            await client._start_task
-
-        mock_colab_transport.assert_called_once_with(mock_wss)
-        mock_client.assert_called_with(mock_colab_transport.return_value)
+        await read(ws, "notifications/initialized")
+        if delayed:
+            await respond(ws, await read(ws, "tools/list"), {"tools": []})
+            assert not notebook.connected
+        execute = (
+            tool("execute_cell", "cellIndex")
+            if legacy
+            else tool("run_code_cell", "cellId")
+        )
+        await respond(
+            ws,
+            await read(ws, "tools/list"),
+            {
+                "tools": [tool("add_code_cell", "code", "language"), execute],
+            },
+        )
+        await asyncio.wait_for(notebook.ready.wait(), 5)
+        yield ws
+    async with asyncio.timeout(5):
+        async with socket.connection_lock:
+            pass
+    assert not notebook.connected
 
 
-class TestColabTransport:
-    @pytest.mark.asyncio
-    @patch("colab_mcp.session.ClientSession")
-    async def test_connect_session(self, mock_client_session, mock_wss):
-        transport = session.ColabTransport(mock_wss)
-        mock_client_session.return_value.__aenter__ = AsyncMock()
-        async with transport.connect_session(foo="bar") as client_session:
-            assert (
-                client_session
-                == mock_client_session.return_value.__aenter__.return_value
+async def test_initial_registry_and_disconnected_errors(browser):
+    async with Bridge() as bridge:
+        tools = (await bridge.list_tools(None, None)).tools
+        assert {
+            OPEN,
+            "add_code_cell",
+            "add_text_cell",
+            "update_cell",
+            "run_code_cell",
+            "execute_cell",
+        } <= {item.name for item in tools}
+        assert (await call(bridge, "add_code_cell", code="1")).is_error
+        assert not bridge.sessions
+        browser.assert_not_called()
+        with pytest.raises(MCPError):
+            await call(bridge, "unknown")
+
+
+async def test_timeout_late_connection_cached_tools_and_reconnect(browser):
+    async with Bridge() as bridge:
+        before = await bridge.list_tools(None, None)
+        response = await call(bridge, OPEN, wait_seconds=0.01)
+        assert not response.structured_content["result"]
+        notebook = bridge.sessions["default"]
+        opened = urlsplit(browser.call_args.args[0])
+        assert opened.path == SCRATCH_PATH
+        assert parse_qs(opened.fragment) == {
+            "mcpProxyToken": [notebook.socket.token],
+            "mcpProxyPort": [str(notebook.socket.port)],
+        }
+        assert notebook.socket.token not in response.model_dump_json()
+        async with tab(notebook, delayed=True) as ws:
+            assert (await call(bridge, OPEN)).structured_content["result"]
+            browser.assert_called_once()
+            assert before == await bridge.list_tools(None, None)
+            pending = asyncio.create_task(
+                call(bridge, "add_code_cell", code="print(42)")
             )
+            request = await read(ws, "tools/call")
+            assert request["params"]["arguments"] == {
+                "code": "print(42)",
+                "language": "python",
+            }
+            await respond(
+                ws,
+                request,
+                {
+                    "content": [{"type": "text", "text": "inserted"}],
+                    "structuredContent": {"cellId": "abc"},
+                },
+            )
+            result = await asyncio.wait_for(pending, 5)
+            assert result.structured_content["cellId"] == "abc"
+            assert result.content[0].text == "inserted"
+            assert (await call(bridge, "execute_cell", cellIndex=0)).is_error
+            run = asyncio.create_task(call(bridge, "execute_cell", cellId="abc"))
+            request = await read(ws, "tools/call")
+            assert request["params"]["name"] == "run_code_cell"
+            assert request["params"]["arguments"] == {"cellId": "abc"}
+            await respond(
+                ws,
+                request,
+                {"content": [{"type": "text", "text": "error"}], "isError": True},
+            )
+            assert (await asyncio.wait_for(run, 5)).is_error
+        assert not (await call(bridge, STATUS)).structured_content["connected"]
+        async with tab(notebook, legacy=True) as ws:
+            run = asyncio.create_task(call(bridge, "execute_cell", cellIndex=0))
+            request = await read(ws, "tools/call")
+            assert request["params"]["name"] == "execute_cell"
+            assert request["params"]["arguments"] == {"cellIndex": 0}
+            await respond(ws, request, {"content": []})
+            assert not (await asyncio.wait_for(run, 5)).is_error
 
-        mock_client_session.assert_called_once_with(
-            mock_wss.read_stream, mock_wss.write_stream, foo="bar"
-        )
+
+async def test_request_cancellation_does_not_kill_pairing(browser):
+    async with Bridge() as bridge:
+        waiting = asyncio.create_task(call(bridge, OPEN, wait_seconds=60))
+        async with asyncio.timeout(5):
+            while not browser.called:
+                await asyncio.sleep(0.01)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        async with tab(bridge.sessions["default"]):
+            assert (await call(bridge, STATUS)).structured_content["connected"]
 
 
-class TestColabSessionProxy:
-    @pytest.mark.asyncio
-    @patch("colab_mcp.session.ToolInjectionMiddleware")
-    @patch("colab_mcp.session.ColabWebSocketServer")
-    @patch("colab_mcp.session.ColabProxyClient")
-    @patch("colab_mcp.session.ColabProxyMiddleware")
-    async def test_start_proxy_server(
-        self,
-        mock_colab_proxy_middleware,
-        mock_colab_proxy_client,
-        mock_colab_web_socket_server,
-        mock_tool_injection_middleware,
-    ):
-        mock_colab_web_socket_server.return_value.__aenter__ = AsyncMock()
-        mock_colab_proxy_client.return_value.__aenter__ = AsyncMock()
-        proxy = session.ColabSessionProxy()
-        await proxy.start_proxy_server()
-        mock_colab_proxy_client.assert_called_once()
-        assert proxy.proxy_server is not None
-        mock_colab_proxy_middleware.assert_called_once()
-        mock_tool_injection_middleware.assert_called_once()
+async def test_two_notebooks_are_isolated(browser):
+    async with Bridge() as bridge:
+        for label in ("a", "b"):
+            await call(
+                bridge,
+                OPEN,
+                session=label,
+                wait_seconds=0,
+                notebook_url=COLAB + "/drive/" + label,
+            )
+        a, b = bridge.sessions.values()
+        assert a.socket.token != b.socket.token and a.socket.port != b.socket.port
+        async with tab(a) as wa, tab(b) as wb:
+            for label, ws in [("b", wb), ("a", wa)]:
+                task = asyncio.create_task(
+                    call(bridge, "add_code_cell", session=label, code=label)
+                )
+                request = await read(ws, "tools/call")
+                assert request["params"]["arguments"]["code"] == label
+                assert "session" not in request["params"]["arguments"]
+                await respond(ws, request, {"content": []})
+                assert not (await asyncio.wait_for(task, 5)).is_error
+            other = await call(bridge, OPEN, session="b", notebook_url=a.target)
+            assert other.is_error
+        await call(bridge, CLOSE, session="a")
+        assert list(bridge.sessions) == ["b"]
 
-    @pytest.mark.asyncio
-    async def test_cleanup(self):
-        proxy = session.ColabSessionProxy()
-        proxy._exit_stack = AsyncMock()
-        await proxy.cleanup()
-        proxy._exit_stack.aclose.assert_called_once()
+
+async def test_failure_to_launch_is_actionable_and_private(browser):
+    browser.return_value = False
+    async with Bridge() as bridge:
+        result = await call(bridge, OPEN)
+        assert result.is_error
+        assert bridge.sessions["default"].socket.token not in result.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://colab.google.com/drive/x",
+        "https://colab.google.com.example.org/drive/x",
+        "https://colab.google.com@other.org/drive/x",
+        COLAB + "/redirect?url=x",
+        COLAB + "/drive/x%2fy",
+        COLAB + "/github/u/r/blob/../x.ipynb",
+    ],
+)
+async def test_bad_url_never_opens(browser, url):
+    async with Bridge() as bridge:
+        assert (await call(bridge, OPEN, notebook_url=url)).is_error
+        browser.assert_not_called()
+        assert not bridge.sessions
+
+
+async def test_existing_url_is_rebuilt():
+    url = COLAB + "/drive/a-b_9"
+    assert (
+        notebook_target(url + "?usp=sharing&authuser=1#scrollTo=cell")
+        == url + "?authuser=1"
+    )
+    github = "https://colab.google.com/github/a/b/blob/main/dir/demo.ipynb"
+    assert notebook_target(github) == github

@@ -12,22 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Modified for Colab MCP Plus in 2026.
+
 import asyncio
 from colab_mcp.websocket_server import ColabWebSocketServer
-from mcp.types import JSONRPCRequest, JSONRPCResponse, JSONRPCMessage
+from mcp_types import JSONRPCRequest, JSONRPCResponse
 from mcp.shared.message import SessionMessage
 import pytest
 import websockets
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("origin_domain", ["https://colab.google.com", "https://colab.research.google.com"])
+@pytest.mark.parametrize(
+    "origin_domain", ["https://colab.google.com", "https://colab.research.google.com"]
+)
 async def test_successful_connection(origin_domain):
     async with ColabWebSocketServer() as server:
         client = await websockets.connect(
-            f"ws://localhost:{server.port}",
+            f"ws://127.0.0.1:{server.port}",
             origin=origin_domain,
             subprotocols=["mcp"],
+            proxy=None,
             additional_headers={"Authorization": f"Bearer {server.token}"},
         )
         assert server.connection_live.is_set()
@@ -35,7 +40,9 @@ async def test_successful_connection(origin_domain):
 
         await client.close()
         await client.wait_closed()
-        await asyncio.sleep(1)  # Allow server to update state
+        async with asyncio.timeout(3):
+            async with server.connection_lock:
+                pass
 
         assert not server.connection_live.is_set()
         assert not server.connection_lock.locked()
@@ -46,9 +53,10 @@ async def test_unauthorized_origin_rejected():
     async with ColabWebSocketServer() as server:
         with pytest.raises(websockets.exceptions.InvalidStatus):
             await websockets.connect(
-                f"ws://localhost:{server.port}",
+                f"ws://127.0.0.1:{server.port}",
                 origin="https://wrong.com",
                 subprotocols=["mcp"],
+                proxy=None,
                 additional_headers={"Authorization": f"Bearer {server.token}"},
             )
         assert not server.connection_live.is_set()
@@ -58,17 +66,19 @@ async def test_unauthorized_origin_rejected():
 async def test_second_connection_rejected():
     async with ColabWebSocketServer() as server:
         client1 = await websockets.connect(
-            f"ws://localhost:{server.port}",
+            f"ws://127.0.0.1:{server.port}",
             origin="https://colab.google.com",
             subprotocols=["mcp"],
+            proxy=None,
             additional_headers={"Authorization": f"Bearer {server.token}"},
         )
         assert server.connection_live.is_set()
 
         client2 = await websockets.connect(
-            f"ws://localhost:{server.port}",
+            f"ws://127.0.0.1:{server.port}",
             origin="https://colab.google.com",
             subprotocols=["mcp"],
+            proxy=None,
             additional_headers={"Authorization": f"Bearer {server.token}"},
         )
 
@@ -91,9 +101,10 @@ async def test_second_connection_rejected():
 async def test_incoming_message_handling():
     async with ColabWebSocketServer() as server:
         client = await websockets.connect(
-            f"ws://localhost:{server.port}",
+            f"ws://127.0.0.1:{server.port}",
             origin="https://colab.google.com",
             subprotocols=["mcp"],
+            proxy=None,
             additional_headers={"Authorization": f"Bearer {server.token}"},
         )
         assert server.connection_live.is_set()
@@ -102,13 +113,11 @@ async def test_incoming_message_handling():
             jsonrpc="2.0",
             id="abc",
             result={"result": "success"},
-            additional_headers={"Authorization": f"Bearer {server.token}"},
         )
         await client.send(test_message.model_dump_json())
 
         received_msg = await asyncio.wait_for(server.read_stream.receive(), timeout=1)
-        test_json_message = JSONRPCMessage(test_message)
-        assert received_msg.message == test_json_message
+        assert received_msg.message == test_message
 
         await client.close()
 
@@ -117,9 +126,10 @@ async def test_incoming_message_handling():
 async def test_outgoing_message_handling():
     async with ColabWebSocketServer() as server:
         client = await websockets.connect(
-            f"ws://localhost:{server.port}",
+            f"ws://127.0.0.1:{server.port}",
             origin="https://colab.google.com",
             subprotocols=["mcp"],
+            proxy=None,
             additional_headers={"Authorization": f"Bearer {server.token}"},
         )
         assert server.connection_live.is_set()
@@ -143,9 +153,10 @@ async def test_outgoing_message_handling():
 async def test_malformed_incoming_message():
     async with ColabWebSocketServer() as server:
         client = await websockets.connect(
-            f"ws://localhost:{server.port}",
+            f"ws://127.0.0.1:{server.port}",
             origin="https://colab.google.com",
             subprotocols=["mcp"],
+            proxy=None,
             additional_headers={"Authorization": f"Bearer {server.token}"},
         )
         assert server.connection_live.is_set()
@@ -166,9 +177,10 @@ async def test_bad_token():
     ):
         async with ColabWebSocketServer() as server:
             await websockets.connect(
-                f"ws://localhost:{server.port}",
+                f"ws://127.0.0.1:{server.port}",
                 origin="https://colab.google.com",
                 subprotocols=["mcp"],
+                proxy=None,
                 additional_headers={"Authorization": "Bearer bad_token"},
             )
 
@@ -181,9 +193,10 @@ async def test_no_auth():
     ):
         async with ColabWebSocketServer() as server:
             await websockets.connect(
-                f"ws://localhost:{server.port}",
+                f"ws://127.0.0.1:{server.port}",
                 origin="https://colab.google.com",
                 subprotocols=["mcp"],
+                proxy=None,
             )
 
 
@@ -195,9 +208,10 @@ async def test_malformed_auth_header():
     ):
         async with ColabWebSocketServer() as server:
             await websockets.connect(
-                f"ws://localhost:{server.port}",
+                f"ws://127.0.0.1:{server.port}",
                 origin="https://colab.google.com",
                 subprotocols=["mcp"],
+                proxy=None,
                 additional_headers={"Authorization": f"Bearer?{server.token}"},
             )
 
@@ -206,16 +220,48 @@ async def test_malformed_auth_header():
 async def test_token_in_url():
     async with ColabWebSocketServer() as server:
         client = await websockets.connect(
-            f"ws://localhost:{server.port}?access_token={server.token}",
+            f"ws://127.0.0.1:{server.port}?access_token={server.token}",
             origin="https://colab.google.com",
             subprotocols=["mcp"],
+            proxy=None,
         )
         assert server.connection_live.is_set()
         assert server.connection_lock.locked()
 
         await client.close()
         await client.wait_closed()
-        await asyncio.sleep(1)  # Allow server to update state
+        async with asyncio.timeout(3):
+            async with server.connection_lock:
+                pass
 
         assert not server.connection_live.is_set()
         assert not server.connection_lock.locked()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1"])
+async def test_advertised_port_is_the_only_loopback_port(host):
+    async with ColabWebSocketServer(host) as server:
+        assert {s.getsockname()[:2] for s in server._server.sockets} == {
+            ("127.0.0.1", server.port)
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        "fake_access_token={token}",
+        "access_token={token}-extra",
+        "access_token={token}&access_token=other",
+    ],
+)
+async def test_exact_query_token(query):
+    async with ColabWebSocketServer() as server:
+        with pytest.raises(websockets.exceptions.InvalidStatus):
+            await websockets.connect(
+                f"ws://127.0.0.1:{server.port}?" + query.format(token=server.token),
+                origin="https://colab.google.com",
+                subprotocols=["mcp"],
+                proxy=None,
+            )
