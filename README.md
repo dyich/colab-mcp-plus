@@ -1,28 +1,88 @@
 # Colab MCP Plus
 
 [![Compatibility](https://github.com/dyich/colab-mcp-plus/actions/workflows/compatibility.yml/badge.svg)](https://github.com/dyich/colab-mcp-plus/actions/workflows/compatibility.yml)
-[中文说明](#中文快速开始) · [Issue review](ISSUES.md) · [Apache-2.0](LICENSE)
+[Apache 2.0](LICENSE)
 
-Connect **Codex**, **Claude Code** or **Antigravity** to Google Colab in your local browser. The notebook tools are visible on the first MCP request, even if your client caches the list. You choose when to connect and which notebook the agent may edit.
+[English](#install-once) · **[中文安装与使用](#中文快速开始)** · [Client setup](#configure-your-client) · [Try it](#try-it) · [Troubleshooting](#troubleshooting)
 
-Unofficial community fork of [googlecolab/colab-mcp](https://github.com/googlecolab/colab-mcp/tree/b9ab3899e0f1fa493390b1fd6d54aa2e464ecdf1). The Plus changes are independently maintained. Google does not maintain this fork.
+Open a Google Colab notebook in your browser, approve the connection, then ask your AI assistant to read, edit and run cells. A new session opens the standard Colab notebook creation page. You can also reopen a saved notebook or choose a temporary Scratchpad.
+
+用 AI 助手新建、编辑和运行 Colab 笔记本。默认打开普通笔记本，可在 Colab 中保存到 Google Drive，下次凭链接继续编辑。[直接查看中文教程 →](#中文快速开始)
+
+This community fork of [googlecolab/colab-mcp](https://github.com/googlecolab/colab-mcp/tree/b9ab3899e0f1fa493390b1fd6d54aa2e464ecdf1) is independently maintained. Google does not maintain this fork.
+
+| Client | Setup | Test coverage |
+| --- | --- | --- |
+| Codex | [TOML](#codex) | Simulated MCP client |
+| Claude Code | [CLI](#claude-code) | Simulated MCP client |
+| Antigravity | [JSON](#antigravity) | Simulated MCP client |
+| Claude Desktop | [Local JSON](#claude-desktop) | Experimental configuration, no desktop app test |
 
 ## Install once
 
-Use [uv](https://docs.astral.sh/uv/guides/tools/) and Git on the computer running your client and browser. Sign in to the Google account where you want to save notebooks. Run this once in a terminal.
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and [Git](https://git-scm.com/downloads) on the computer running the client and browser. Run `uv --version` and `git --version` in a terminal to check both. Sign in to your preferred Google account in the default browser.
+
+**Choose one installation method.** All clients on this computer can launch the same executable. [uv isolates the dependencies](https://docs.astral.sh/uv/concepts/tools/) and precompiles them during installation. Starting the installed command skips the Git download and dependency resolution. The Python you select here runs the local MCP server. Colab runs notebook cells in the [selected runtime](https://research.google.com/colaboratory/faq.html).
+
+### Option A · Let uv select Python
 
 ```sh
 uv tool install --python 3.13 --compile-bytecode git+https://github.com/dyich/colab-mcp-plus.git
-uv tool dir --bin
 ```
 
-The second command prints the executable directory. If your desktop app cannot find `colab-mcp-plus`, set its command to the full path there, ending in `colab-mcp-plus.exe` on Windows. To check the local command, run `colab-mcp-plus --help`. To use a reviewed revision, append `@<full-commit-sha>` to the Git URL.
+uv looks for Python 3.13 and can download it if needed. You can install directly from GitHub without cloning the repository or downloading a wheel.
 
-**Upgrading from 1.1** — Replace the previous `uvx` command and all of its Git arguments with the installed command below. Keep only one server entry. Restart your client. The first installation downloads dependencies and precompiles Python files. Subsequent launches run the executable directly, without a Git fetch or package resolution. Browser pairing still needs an internet connection and your approval.
+### Option B · Use your own Python
+
+The [package](pyproject.toml) requires Python 3.11 or later. CI uses 3.13. [`--python` accepts an executable path](https://docs.astral.sh/uv/concepts/python-versions/). The commands below disable automatic Python downloads. The first install still needs internet access for the package and its dependencies.
+
+**Windows · PowerShell.** Replace the example path with your own. For Anaconda, activate your preferred environment and run `python -c "import sys; print(sys.executable)"` to find it.
+
+```powershell
+uv tool install --python "D:\Anaconda\python.exe" --no-python-downloads --compile-bytecode git+https://github.com/dyich/colab-mcp-plus.git
+```
+
+**macOS and Linux · Terminal.** This uses the interpreter resolved by `python3`. You can also supply its absolute path.
+
+```sh
+uv tool install --python "$(python3 -c 'import sys; print(sys.executable)')" --no-python-downloads --compile-bytecode git+https://github.com/dyich/colab-mcp-plus.git
+```
+
+### Find the executable
+
+Run the block for your OS. It prints the executable path and the help text. Save that path for the client setup. `uv tool list` shows the installed version.
+
+**Windows · PowerShell**
+
+```powershell
+$exe = (Join-Path (uv tool dir --bin) 'colab-mcp-plus.exe').Replace('\', '/')
+$exe
+& $exe --help
+```
+
+**macOS and Linux · Terminal**
+
+```sh
+exe="$(uv tool dir --bin)/colab-mcp-plus"
+echo "$exe"
+"$exe" --help
+```
+
+## Configure your client
+
+Use the section for your client. When `colab-mcp-plus` is on the client's `PATH`, the short command works. For desktop apps, use the [full path printed above](#find-the-executable) in `command`. Example paths vary by account.
+
+| OS | Example value for `command` |
+| --- | --- |
+| Windows | `C:/Users/alex/.local/bin/colab-mcp-plus.exe` |
+| macOS | `/Users/alex/.local/bin/colab-mcp-plus` |
+| Linux | `/home/alex/.local/bin/colab-mcp-plus` |
+
+Keep existing servers. If upgrading from `uvx`, replace the old Colab command, clear the Git arguments and keep one entry. Completely quit and reopen the client after saving.
 
 ### Codex
 
-Merge this section into `~/.codex/config.toml` (Windows `%USERPROFILE%\.codex\config.toml`). Restart Codex and check `/mcp` in the CLI. [Codex MCP guide](https://developers.openai.com/codex/mcp/)
+Add or update this section in `~/.codex/config.toml` (Windows `%USERPROFILE%\.codex\config.toml`). In the CLI, run `/mcp` to check the server. [Codex MCP guide](https://developers.openai.com/codex/mcp/)
 
 ```toml
 [mcp_servers.colab_plus]
@@ -34,15 +94,32 @@ tool_timeout_sec = 300
 
 ### Claude Code
 
-For a new user-scoped entry use the [Claude Code CLI](https://code.claude.com/docs/en/mcp). If the name already exists, update the old entry in its original scope. Reopen the session and check `/mcp`. Project-scoped configurations can use the JSON below in `.mcp.json`.
+Run these commands in a terminal for a new user-level entry. If needed, replace the last argument of the first command with the quoted full path. For an existing entry, check its scope with `claude mcp get colab_plus` before changing it. In a new session, check `/mcp`. [Claude Code MCP guide](https://code.claude.com/docs/en/mcp)
 
 ```sh
 claude mcp add --transport stdio --scope user colab_plus -- colab-mcp-plus
+claude mcp get colab_plus
 ```
 
 ### Antigravity
 
-In [Antigravity](https://antigravity.google/docs/mcp/), open **MCP Servers → Manage MCP Servers → View raw config**. Merge the `colab_plus` entry into the existing `mcpServers` object in `mcp_config.json`. Refresh the servers or restart the app.
+- **IDE** — Open **… → MCP Servers → Manage MCP Servers → View raw config**.
+- **App** — Open **Customizations → Installed → MCP Servers → Copy Config File Path**, then open that file.
+
+Merge the [JSON below](#json-configuration) into `mcp_config.json`. Restart the server or refresh the list. [Antigravity MCP guide](https://antigravity.google/docs/mcp/)
+
+### Claude Desktop
+
+**Experimental.** Use the [local MCP configuration](https://modelcontextprotocol.io/docs/develop/connect-local-servers) on the computer running Claude Desktop. Merge the [JSON below](#json-configuration) into the file for your OS and set `command` to the full executable path.
+
+- Windows — `%APPDATA%\Claude\claude_desktop_config.json`
+- macOS — `~/Library/Application Support/Claude/claude_desktop_config.json`
+
+Fully quit and reopen Claude Desktop. In a chat, check **+ → Connectors** for `colab_plus`. [Claude Desktop help](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop)
+
+### JSON configuration
+
+For Antigravity or Claude Desktop, the complete file for a first server looks like this. If `mcpServers` exists, add only the `colab_plus` entry inside it. Use forward slashes in Windows paths.
 
 ```json
 {
@@ -57,68 +134,291 @@ In [Antigravity](https://antigravity.google/docs/mcp/), open **MCP Servers → M
 
 ## Try it
 
-1. Ask the agent to call `open_colab_browser_connection` once. A fresh session uses [Colab's new notebook flow](https://colab.research.google.com/notebook#create=true). Rename the file in Colab and check that you have a saved `/drive/...` URL. Google controls file creation and saving. This bridge does not request Drive API credentials.
-2. Review the MCP request in the browser and click **Connect**. Keep the tab open. The tool returns without waiting for your click by default. A pending response with `connected=false` is normal. Call `colab_status` to check progress.
-3. If Colab created a file but lost the connection prompt during a redirect, copy **only** the notebook's clean `https://colab.research.google.com/drive/<id>` link. Call `open_colab_browser_connection` with that `notebook_url` and the same session. This pairs the saved file with fresh credentials. If no file was created, first use [colab.new](https://colab.new/) in the intended Google account, then supply the saved link.
-4. After `phase=ready`, ask the agent to insert a cell containing `print(6 * 7)`, run that cell by ID and show its output. If needed, connect the Colab compute runtime separately. Expect `42`.
-5. Call `disconnect_colab` to close the local bridge. To stop runtime resource usage, manage the runtime in Colab.
+Start with a disposable notebook. Send this message to your assistant.
 
-**Privacy** — Never paste the pairing token or the `#...` fragment into chat, config files or issues. Your agent can edit a paired notebook and access data available to code running there. Review approvals. If execution is interrupted, inspect the notebook before retrying.
+> Use Colab to create one normal notebook with session name `report`. Wait for me to approve the connection before editing. Keep using this session for every step.
+
+1. In Colab, confirm the account, rename the notebook and approve the **MCP Connect** prompt. Keep the tab open. Signing in can interrupt pairing. If the prompt is missing, use the recovery steps below.
+2. Ask the assistant to call `colab_status(session="report")`. An initial `connected=false` is expected while approval is pending. Wait for `phase=ready`.
+3. Ask it to add a code cell containing `print(6 * 7)`, run that cell by ID and show the output. Connect the Colab compute runtime if prompted. Expect `42`.
+4. Save in Colab and wait for the saved indicator. Look for a `/drive/` URL, then reopen the file from Google Drive and check the cell. **`ready` confirms the browser connection only.** Google controls [notebook storage](https://research.google.com/colaboratory/faq.html).
+5. Ask the assistant to call `disconnect_colab(session="report")`. Stop the compute runtime separately in Colab if you are finished with it.
+
+### Open a saved notebook or recover a missing prompt
+
+If Colab created a notebook but the pairing prompt disappeared, keep the pending `report` session. Take the saved Colab link, remove everything from `#` onward, and keep only the clean `/drive/FILE_ID` URL. Ask the assistant to make this **MCP tool call** with the actual file ID. Do not run it in a terminal or notebook.
+
+```text
+open_colab_browser_connection(session="report", notebook_url="https://colab.research.google.com/drive/FILE_ID")
+```
+
+If no file was created, first make one at [colab.new](https://colab.new/) in the intended account and save it. To switch away from an already connected notebook, disconnect first or choose another session name.
+
+> **Privacy** — Never share the pairing token or the `#…` fragment. Only approve a tab you trust. An agent can edit the notebook and run code with access to data available to its runtime. Review the code before execution and remove sensitive data from reports and logs.
 
 ### Choose a notebook
 
-These are example tool calls for the agent, one per session. Use the same session label on subsequent calls to that notebook.
-
-```text
-open_colab_browser_connection(session="report")
-open_colab_browser_connection(session="quick", mode="scratchpad")
-open_colab_browser_connection(session="resume", notebook_url="https://colab.research.google.com/drive/REPLACE_ME")
-colab_status(session="report")
-disconnect_colab(session="report")
-```
-
-- The default mode for a fresh session is `new`. Pass `mode="scratchpad"` to use a temporary notebook. To open an existing file, pass `notebook_url` without `mode`. Both Colab Drive and simple Colab `/github/owner/repo/blob/main/file.ipynb` links are accepted. A numeric `authuser` is preserved.
-- An omitted session name means `default`. Repeating an open request reuses a pending or connected session. For another fresh notebook, choose a different name. After a disconnect, use the saved URL to resume. A client restart forgets local sessions.
-- The bridge supports up to eight listeners. Colab account limits still apply. A name identifies the local connection, not the identity of a manually paired tab. Confirm the tab before editing.
-
-### What is taking time?
-
-| Status | Next step |
+| Goal | Ask the assistant to call |
 | --- | --- |
-| Server missing from the client | Verify the installed command or its full path. Remove obsolete Git arguments and restart the client. |
-| `idle` | The server is responding. Open a session or check its name. |
-| `opening` or `launch_failed` | Check the default browser on the machine running the server. Avoid mixing Windows clients with a separate WSL, SSH or container network. |
-| `waiting_for_browser` | Sign in, check the Colab tab and approve pairing. If the prompt disappeared, use the clean Drive link as described above. |
-| `handshaking` or `loading_tools` | The tab reached the local listener. Wait for Colab to finish advertising its tools. |
-| `ready` | The browser has supplied tools. The compute runtime may still require a connection. |
-| `handshake_failed` or `disconnected` | Reconnect in the original tab or disconnect the bridge and reopen the saved URL. |
+| Start a normal notebook | `open_colab_browser_connection(session="report")` |
+| Start a temporary Scratchpad | `open_colab_browser_connection(session="draft", mode="scratchpad")` |
+| Resume a Drive file | `open_colab_browser_connection(session="resume", notebook_url="https://colab.research.google.com/drive/FILE_ID")` |
+| Check a session | `colab_status(session="report")` |
+| Release the local connection | `disconnect_colab(session="report")` |
 
-The server waits at most 0.2 seconds for the local browser launcher before reporting its state. Use `wait_seconds` between 0 and 120 to optionally wait for pairing. A timeout leaves the listener running. A successful pairing alone cannot verify that Drive saved the file. [Colab storage FAQ](https://research.google.com/colaboratory/faq.html?hl=en)
+- Use `mode` or `notebook_url` separately. `new` is the default for a fresh session. Existing files accept Colab HTTPS links with `/drive/…` or a simple `/github/owner/repo/blob/main/file.ipynb` path. A numeric `authuser` is preserved.
+- Use the same `session` on every call for a notebook. The default is `default`. Repeating an open request reuses a pending or connected session. For another file, choose a new name. Each server process supports up to eight sessions. Restarting it clears the session list. Use the saved URL to resume.
+- `wait_seconds` defaults to `0`. The server gives the browser launcher up to 0.2 seconds before reporting progress. You can request up to 120 seconds of pairing wait. A timeout leaves the listener open.
 
 ### Tool compatibility
 
-| Tool | When to use it |
-| --- | --- |
-| `open_colab_browser_connection`, `colab_status`, `disconnect_colab` | Manage pairing. The default pairing wait is 0 seconds. |
-| `get_cells`, `add_code_cell`, `add_text_cell`, `update_cell` | Read, insert or replace cells. Use the exact ID returned by Colab. |
-| `run_code_cell`, `execute_cell` | Run by `cellId` or use `execute_cell(cellIndex=...)` on a frontend that accepts indexes. |
-| `move_cell`, `delete_cell` | Reorder or delete a cell by ID when the browser offers the operation. |
+The client can list all 11 tools before pairing. Check `colab_status` for the operations the paired Colab tab offers.
 
-A stable local tool list is not a guarantee that every browser version implements every tool. Unsupported operations return errors. This is a browser bridge. It does not allocate GPUs, keep idle runtimes alive, read arbitrary local files or change client permissions. [Issue-by-issue notes and workarounds](ISSUES.md)
+| Tools | Purpose |
+| --- | --- |
+| `open_colab_browser_connection`, `colab_status`, `disconnect_colab` | Start, inspect or close a session |
+| `get_cells`, `add_code_cell`, `add_text_cell`, `update_cell` | Read, insert or replace cells. Updating replaces the entire cell content. |
+| `run_code_cell`, `execute_cell` | Run by `cellId`. On compatible frontends, `execute_cell` also accepts a zero-based `cellIndex`. Supply one identifier. |
+| `move_cell`, `delete_cell` | Move or remove a cell by ID |
+
+Choose GPUs and manage runtimes in Colab. The bridge does not allocate hardware, keep runtimes alive or provide direct file transfers. See [upstream issues and workarounds](ISSUES.md).
+
+## Troubleshooting
+
+| Symptom or phase | What to do |
+| --- | --- |
+| Client cannot find the server | Run the [executable check](#find-the-executable), paste the full path into `command`, clear stale `uvx` arguments and restart the client. |
+| `idle` | The server is responding. Open a notebook or check the session name. |
+| `opening` or `launch_failed` | Check the default browser. Run the client, server and browser on the same machine and network environment. WSL, containers and SSH can separate them. |
+| `waiting_for_browser` | Approve the prompt in Colab. If it disappeared, [pair the saved file](#open-a-saved-notebook-or-recover-a-missing-prompt). |
+| `handshaking` or `loading_tools` | Allow the tab to finish loading and check status again. |
+| `ready` but code will not run | Check the browser's available tools, cell ID and compute runtime connection. |
+| `handshake_failed` or `disconnected` | Reconnect in the tab, or disconnect the session and open the saved link again. |
+| An edit or run timed out | Inspect the notebook before retrying. The action may already have completed. |
 
 ### Update the installed command
 
-Quit clients using this tool, especially on Windows. If installed from GitHub, run `uv tool upgrade colab-mcp-plus --reinstall` and restart the clients. If installed from a wheel, reinstall from the new wheel instead.
+Quit clients using this installation. To update an unpinned [uv tool](https://docs.astral.sh/uv/concepts/tools/#upgrading-tools) installed from GitHub, run the following command and restart the clients.
+
+```sh
+uv tool upgrade colab-mcp-plus --reinstall --compile-bytecode
+```
+
+To change the Python path, repeat the chosen install command with `--reinstall` after `uv tool install`. To pin a reviewed revision, append `@<full-commit-sha>` to the Git URL and substitute the commit hash. Update the pin explicitly when changing revisions.
+
+### Uninstall
+
+Remove the `colab_plus` entry from each client that uses it. For the user-level Claude Code entry above, run `claude mcp remove colab_plus --scope user`. Quit those clients and uninstall the shared tool.
+
+```sh
+uv tool uninstall colab-mcp-plus
+```
+
+Saved notebooks remain in Google Drive.
+
+---
 
 ## 中文快速开始
 
-这是面向 **Codex、Claude Code、Antigravity** 的非官方社区版。安装和配置示例见上方。先安装一次，再让客户端直接运行 `colab-mcp-plus`。如果电脑上已有旧配置，请替换原来的 `uvx` 命令并清空参数。Windows 下可运行 `uv tool dir --bin` 查找程序路径，使用正斜杠填写完整的 `.exe` 路径。
+[安装](#安装一次) · [配置客户端](#配置客户端) · [新建与保存](#新建与保存) · [继续编辑](#继续编辑已有笔记本) · [排查问题](#常见问题) · [更新与卸载](#更新与卸载) · [English](#install-once)
 
-1. 想正常新建时，可以对助手说「用 Colab 新建一份普通笔记本，会话名为 report。等我确认连接后再操作。」在页面里重命名，确认已保存并出现 `/drive/...` 地址。临时草稿需要显式指定 `mode="scratchpad"`。
-2. 看到配对请求后点击 **Connect**。默认不等待点击，初次返回 `connected=false` 很常见。让助手调用 `colab_status(session="report")`，看到 `ready` 再编辑。运行代码时可能还需连接计算运行时。
-3. 如果已经新建文件，却没出现配对提示，把地址栏中 `#` 及后面的内容全部去掉，仅用干净的 `/drive/...` 链接作为 `notebook_url`，沿用同一会话再调用一次。请勿分享配对令牌。若登录跳转中断新建，可先用 [colab.new](https://colab.new/) 建好文件再按此方式连接。
-4. 想再建一本就换个会话名。同一会话重复调用会复用当前连接。下次要继续编辑，请指定保存后的笔记本链接。`disconnect_colab` 只断开本地桥接，停止运行时需要在 Colab 里另行操作。
+Colab MCP Plus 是 [Google Colab MCP](https://github.com/googlecolab/colab-mcp) 的非官方社区分支。助手可以在你确认连接后读取、编辑和运行笔记本单元格。新会话默认打开普通笔记本，需要临时草稿时才选择 Scratchpad。
+
+**验证范围**　自动化测试模拟了 Codex、Claude Code 和 Antigravity 的协议请求以及 Colab 标签页。Claude Desktop 提供试用配置。测试没有启动这四个客户端，也没有登录 Google 账号验证云端保存。
+
+### 安装一次
+
+在运行客户端和浏览器的电脑上安装 [uv](https://docs.astral.sh/uv/getting-started/installation/) 和 [Git](https://git-scm.com/downloads)。打开终端，分别运行 `uv --version` 和 `git --version`，两条命令都应显示版本号。用默认浏览器登录准备保存笔记本的 Google 账号。
+
+**下面两种方式任选一种。** 同一台电脑上的多个客户端可以共用一次安装。首次安装需要联网下载项目和依赖，之后客户端直接启动本地程序，无需每次访问 GitHub。无需手动下载 ZIP 或 `.whl` 文件。
+
+#### 方式一　让 uv 选择 Python
+
+在 Windows PowerShell、macOS 或 Linux 终端执行这一行。
+
+```sh
+uv tool install --python 3.13 --compile-bytecode git+https://github.com/dyich/colab-mcp-plus.git
+```
+
+uv 会查找 Python 3.13，找不到时可以自动下载。无需预先安装 Anaconda。
+
+#### 方式二　指定自己的 Python
+
+[本项目](pyproject.toml) 要求 Python 3.11 及以上，自动化测试使用 3.13。`--python` 可以指定解释器路径，`--no-python-downloads` 禁止 uv 额外下载 Python。uv 使用选定的解释器创建[独立环境](https://docs.astral.sh/uv/concepts/tools/)，依赖装在该环境里。请保留原解释器。
+
+**Windows PowerShell**　如果使用 Anaconda，先激活想用的环境，再执行 `python -c "import sys; print(sys.executable)"`。用输出的路径替换示例中的 `D:\Anaconda\python.exe`。
+
+```powershell
+uv tool install --python "D:\Anaconda\python.exe" --no-python-downloads --compile-bytecode git+https://github.com/dyich/colab-mcp-plus.git
+```
+
+**macOS 和 Linux**　下面的命令会使用当前 `python3` 对应的解释器。也可以把 `--python` 后面引号里的内容换成解释器的完整路径。
+
+```sh
+uv tool install --python "$(python3 -c 'import sys; print(sys.executable)')" --no-python-downloads --compile-bytecode git+https://github.com/dyich/colab-mcp-plus.git
+```
+
+本地 Python 负责启动 MCP。笔记本代码在 Colab 选定的运行时执行，使用云端运行时时，本地的 Anaconda 包不会自动出现在云端。
+
+#### 查找启动程序
+
+按系统执行下面一组命令。第一项输出是启动程序的完整路径，接下来应显示帮助信息。记下这个路径，配置客户端时会用到。运行 `uv tool list` 可查看已安装的版本。
+
+**Windows PowerShell**
+
+```powershell
+$exe = (Join-Path (uv tool dir --bin) 'colab-mcp-plus.exe').Replace('\', '/')
+$exe
+& $exe --help
+```
+
+**macOS 和 Linux**
+
+```sh
+exe="$(uv tool dir --bin)/colab-mcp-plus"
+echo "$exe"
+"$exe" --help
+```
+
+### 配置客户端
+
+只配置你使用的客户端。终端能找到 `colab-mcp-plus` 时可以直接用命令名。桌面应用建议在 `command` 中填写上一步输出的完整路径。下表给出的是示例，请按实际路径填写。
+
+| 系统 | 启动程序路径示例 |
+| --- | --- |
+| Windows | `C:/Users/alex/.local/bin/colab-mcp-plus.exe` |
+| macOS | `/Users/alex/.local/bin/colab-mcp-plus` |
+| Linux | `/home/alex/.local/bin/colab-mcp-plus` |
+
+保留其他 MCP 服务。已经配置过旧版时，替换原来的 `uvx` 命令，清空旧的 Git 参数，避免重复注册。保存配置后完全退出并重启客户端。
+
+#### 配置 Codex
+
+打开 `~/.codex/config.toml`。Windows 可按 `Win + R`，输入 `notepad "%USERPROFILE%\.codex\config.toml"`。添加或更新下列配置。使用 Codex CLI 时可输入 `/mcp` 查看状态。[官方说明](https://developers.openai.com/codex/mcp/)
+
+```toml
+[mcp_servers.colab_plus]
+command = "colab-mcp-plus"
+args = []
+startup_timeout_sec = 30
+tool_timeout_sec = 300
+```
+
+#### 配置 Claude Code
+
+首次添加用户级配置时，在终端执行下列命令。若命令名无法启动，把第一行末尾的 `colab-mcp-plus` 换成带引号的完整路径。已有同名服务时，先用第二行查看原配置的作用范围。重新打开会话后输入 `/mcp` 检查。[官方说明](https://code.claude.com/docs/en/mcp)
+
+```sh
+claude mcp add --transport stdio --scope user colab_plus -- colab-mcp-plus
+claude mcp get colab_plus
+```
+
+#### 配置 Antigravity
+
+- **IDE** 打开 **… → MCP Servers → Manage MCP Servers → View raw config**。
+- **App** 打开 **Customizations → Installed → MCP Servers → Copy Config File Path**，再打开复制路径所指的文件。
+
+把[下方 JSON](#通用-json-配置) 合并到 `mcp_config.json`，保存后刷新列表或重启该服务。[官方说明](https://antigravity.google/docs/mcp/)
+
+#### 配置 Claude Desktop
+
+**试用配置，尚未在桌面端实测。** 打开对应的[本地 MCP 配置文件](https://modelcontextprotocol.io/docs/develop/connect-local-servers)，按下方示例配置，建议把 `command` 换成完整路径。
+
+- Windows 使用 `%APPDATA%\Claude\claude_desktop_config.json`。
+- macOS 使用 `~/Library/Application Support/Claude/claude_desktop_config.json`。
+
+完全退出并重新打开 Claude Desktop，在聊天输入框旁点击 **+ → Connectors**，检查是否能看到 `colab_plus`。[桌面端帮助](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop)
+
+#### 通用 JSON 配置
+
+Antigravity 和 Claude Desktop 分别使用各自的配置文件，可以共用下面的写法。如果文件中已经有 `mcpServers`，只把 `colab_plus` 这一项加到已有对象里。Windows 路径可使用正斜杠 `/`。
+
+```json
+{
+  "mcpServers": {
+    "colab_plus": {
+      "command": "colab-mcp-plus",
+      "args": []
+    }
+  }
+}
+```
+
+### 新建与保存
+
+建议先用空白笔记本试一次。配置好客户端后，直接对助手说下面这句话。
+
+> 用 Colab 新建一个普通笔记本，会话名为 `report`。先打开一次，等我确认连接后再编辑。接下来的操作都用同一个会话。
+
+1. 在 Colab 里确认 Google 账号，给笔记本改名，核对 MCP 配对请求后点击 **Connect**，保持标签页打开。若没有配对框，按[下节](#继续编辑已有笔记本)操作。
+2. 让助手调用 `colab_status(session="report")`。默认不等待用户点击，刚打开时出现 `connected=false` 很常见。等到 `phase=ready` 再编辑。
+3. 告诉助手「在 report 中添加一个代码单元格，写入 `print(6 * 7)`，按单元格 ID 运行并告诉我输出」。如有提示，另行连接 Colab 计算运行时。预期结果是 `42`。
+4. 在 Colab 中保存，等待页面显示已保存，检查网址是否含有 `/drive/`。再从 Google Drive 打开这份文件，确认刚才的代码还在。**`ready` 只表示浏览器已连接。** [文件的创建和保存由 Colab 管理](https://research.google.com/colaboratory/faq.html)。
+5. 完成后可让助手调用 `disconnect_colab(session="report")` 断开本地连接。如果还要停止计算资源，请在 Colab 中单独管理运行时。
+
+### 继续编辑已有笔记本
+
+如果新文件已保存，但跳转后没有出现配对框，沿用等待中的 `report` 会话。复制 Colab 网址，去掉 `#` 和它后面的所有内容。将下面的 `FILE_ID` 换成实际文件 ID，请助手执行这次 **MCP 工具调用**。这段示例无需粘贴到终端或代码单元格。
+
+```text
+open_colab_browser_connection(session="report", notebook_url="https://colab.research.google.com/drive/FILE_ID")
+```
+
+如果登录跳转后没有创建文件，可先用 [colab.new](https://colab.new/) 新建并保存，再按上面的方法连接。下次重启客户端后，也可以用保存好的链接继续编辑。
+
+> **隐私提醒**　请勿分享配对令牌或包含 `#…` 的完整链接。配对后助手能编辑笔记本，运行的代码可以访问该运行时能读取的数据。确认标签页和待运行的代码，分享日志前请删去敏感信息。
+
+| 想做的事 | 给助手的提示 |
+| --- | --- |
+| 新建另一份普通笔记本 | 换一个会话名，例如 `open_colab_browser_connection(session="report2")`。 |
+| 只要临时草稿 | 调用 `open_colab_browser_connection(session="draft", mode="scratchpad")`。 |
+| 切换文件 | 使用新会话名，或先断开旧会话。传入 `notebook_url` 时省略 `mode`。 |
+| 确认连接到哪个会话 | 调用 `colab_status(session="report")`，核对当前标签页后再编辑。 |
+
+同一会话名会复用正在等待或已连接的会话。默认名称为 `default`，每个服务进程最多同时保留 8 个会话。服务重启后会话列表会清空。工具参数 `wait_seconds` 可设为 0 到 120 秒，默认 0 秒。等待超时后仍可在浏览器中确认。
+
+### 常见问题
+
+| 现象或状态 | 建议操作 |
+| --- | --- |
+| 客户端找不到服务 | [检查启动程序](#查找启动程序)，把完整路径填入 `command`，清空旧的 `uvx` 参数并重启客户端。 |
+| `idle` | 服务已经响应。检查会话名，或让助手打开笔记本。 |
+| `opening` 或 `launch_failed` | 检查默认浏览器。尽量让客户端、MCP 和浏览器在同一台电脑的同一网络环境中运行。WSL、容器或 SSH 可能将它们隔开。 |
+| `waiting_for_browser` | 在 Colab 确认配对。提示消失时，[用已保存的链接重新连接](#继续编辑已有笔记本)。 |
+| `handshaking` 或 `loading_tools` | 等待标签页加载，再查一次状态。 |
+| `ready` 但运行失败 | 检查计算运行时、单元格 ID 和 `colab_status` 返回的可用工具。 |
+| `handshake_failed` 或 `disconnected` | 尝试在原标签页重连，也可以断开当前会话后用已保存的链接重新打开。 |
+| 编辑或执行中途超时 | 先检查笔记本，操作可能已经完成，直接重试可能导致重复执行。 |
+
+客户端在配对前即可列出 [11 个工具](#tool-compatibility)，配对后可用的操作取决于 Colab 页面。GPU 选择、计算资源释放和文件传输请在 Colab 中处理。[已知问题与解决办法](ISSUES.md)
+
+### 更新与卸载
+
+**更新**　先退出使用这个工具的客户端。从 GitHub 安装且未固定提交版本时，可执行以下命令，完成后重启客户端。
+
+```sh
+uv tool upgrade colab-mcp-plus --reinstall --compile-bytecode
+```
+
+更换 Python 时，在原安装命令的 `uv tool install` 后面加上 `--reinstall`，并更新解释器路径。如果需要固定到审核过的提交，在 Git 地址末尾添加 `@` 和完整提交哈希。切换版本时手动替换哈希。
+
+**卸载**　从各个客户端的配置中移除 `colab_plus` 条目。按上文添加过 Claude Code 用户级配置的用户，可运行 `claude mcp remove colab_plus --scope user`。退出相关客户端后执行下面的命令。已经保存到 Google Drive 的笔记本会保留。
+
+```sh
+uv tool uninstall colab-mcp-plus
+```
+
+---
 
 ## Development
 
-Run `uv sync --locked` and `uv run pytest -q`. [GitHub Actions](https://github.com/dyich/colab-mcp-plus/actions) tests the installed CLI and a simulated Colab peer on Windows and Linux. The three named client fixtures model client behavior. They do not launch the vendor apps or use a Google account. See [CONTRIBUTING.md](CONTRIBUTING.md).
+From a local checkout, run the same test suite used for compatibility checks.
+
+```sh
+uv sync --locked
+uv run pytest -q
+```
+
+[GitHub Actions](https://github.com/dyich/colab-mcp-plus/actions/workflows/compatibility.yml) tests the installed package on Windows and Ubuntu with Python 3.13. [Protocol tests](tests/stdio_test.py) launch the real command. [Session tests](tests/session_test.py) and [WebSocket tests](tests/websocket_server_test.py) simulate browser interactions. These checks do not launch vendor apps, log in to Google or verify Drive persistence. Use [Try it](#try-it) for a live check.
+
+[Contributing](CONTRIBUTING.md) · [Upstream issue review](ISSUES.md) · [Apache License 2.0](LICENSE)
