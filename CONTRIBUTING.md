@@ -1,8 +1,11 @@
-#  Contributions
+# Contributing to Colab MCP Plus
 
-We unfortunately don't have the bandwidth to support review of external contributions, and we 
-don't want user PRs to languish, so we aren't accepting any external contributions right now.
+This is an independent fork of [googlecolab/colab-mcp](https://github.com/googlecolab/colab-mcp). Target the `main` branch of **dyich/colab-mcp-plus** when opening a pull request. GitHub may preselect the parent project.
 
-If you have a great idea or pain point, we would love to hear about it on our 
-[discussions](https://github.com/googlecolab/colab-mcp/discussions) page - the preferred place 
-for issue discussion and feature requests.
+Include a regression test and the affected client, operating system and version. Describe what happened before and after pairing. Remove notebook links, account identifiers, access tokens, browser fragments and private output from screenshots and logs.
+
+Run `uv sync --locked` and `uv run pytest -q`. Use only disposable notebooks for the live checks in the README. Report separately which checks used simulated peers and which used real clients.
+
+## Attribution
+
+The upstream project and its copyright notices are retained under Apache-2.0. This fork changes the packaging, connection handling, tool registration, tests and documentation. New contributions should use the same license.

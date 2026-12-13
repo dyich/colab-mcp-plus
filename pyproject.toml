@@ -1,50 +1,37 @@
+# Modified for Colab MCP Plus. Preserve the upstream authors and module name.
 [project]
-name = "colab-mcp"
-version = "1.0.1"
-description = "An MCP server for Colab"
+name = "colab-mcp-plus"
+version = "1.1.0"
+description = "Community Colab browser bridge for Codex, Claude Code and Antigravity"
 readme = "README.md"
+license = "Apache-2.0"
 authors = [
     { name = "Tyler Pirtle", email = "rtp@google.com" },
     { name = "Josie Cuff", email = "josiecuff@google.com" },
 ]
-requires-python = ">=3.13"
+maintainers = [{ name = "Colab MCP Plus contributors" }]
+requires-python = ">=3.11"
 dependencies = [
-    "anyio>=4.5",
-    "fastmcp==2.14.5",
-    "mcp[cli]>=1.20.0",
-    "pydantic>=2.12.3,<3.0.0",
-    "requests>=2.32.5",
-    "websockets>=15.0.1",
-    "requests-oauth2client>=0.4.0",
-    "google-auth-oauthlib>=0.7.0",
-    "jupyter-kernel-client>=0.9.0",
+    "anyio>=4.5,<5",
+    "mcp>=2.3.0,<3",
+    "pydantic>=2.12.3,<3",
+    "websockets>=15.0.1,<17",
 ]
 
+[project.urls]
+Repository = "https://github.com/dyich/colab-mcp-plus"
+
 [project.scripts]
+colab-mcp-plus = "colab_mcp:main"
 colab-mcp = "colab_mcp:main"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
+[tool.hatch.build.targets.wheel]
+packages = ["src/colab_mcp"]
+
 [dependency-groups]
-dev = [
-    "coverage>=7.13.1",
-    "fastmcp==2.14.5",
-    "jupyter-kernel-client",
-    "pytest>=8.4.2",
-    "pytest-asyncio>=1.2.0",
-    "pytest-cov>=7.0.0",
-    "ruff>=0.14.3",
-]
-commit = [
-    "pre-commit>=4.3.0",
-]
-
-# For local development with the jupyter-kernel-client, uncomment this
-# [tool.uv.sources]
-# jupyter-kernel-client = { path = "../jupyter-kernel-client", editable = true }
-
-
-[[tool.uv.index]]
-url = "https://pypi.org/simple"
+dev = ["pytest>=8.4.2", "pytest-asyncio>=1.2", "ruff>=0.14.3"]
+commit = ["pre-commit>=4.3.0"]
