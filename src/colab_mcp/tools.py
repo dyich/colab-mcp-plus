@@ -38,18 +38,24 @@ TOOLS = {
     for item in (
         tool(
             OPEN,
-            "Open Google Colab locally. Ask the user to click Connect. "
-            "Use a different session name for each concurrent notebook.",
+            "Start Colab pairing. A new session opens a normal notebook by default. "
+            "Reuse the session for status checks. Ask the user to click Connect, "
+            "then call colab_status. Use a fresh session for a different notebook.",
             {
+                "mode": {
+                    "type": "string",
+                    "enum": ["new", "scratchpad"],
+                    "description": "new requests a normal Colab notebook. scratchpad is temporary. Omit with notebook_url.",
+                },
                 "notebook_url": {
                     "type": "string",
-                    "description": "Optional HTTPS Colab Drive or GitHub notebook URL.",
+                    "description": "Existing HTTPS Colab /drive/ or /github/ URL without a pairing fragment. Omit mode.",
                 },
                 "wait_seconds": {
                     "type": "integer",
                     "minimum": 0,
                     "maximum": 120,
-                    "description": "How long to wait for pairing (default 15). Zero returns immediately.",
+                    "description": "Optional seconds to wait for user pairing. Default 0. A pending session remains open.",
                 },
             },
         ),

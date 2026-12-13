@@ -18,6 +18,7 @@
 import asyncio
 import logging
 import secrets
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
 import anyio
@@ -25,10 +26,15 @@ import websockets
 from mcp.shared.message import SessionMessage
 from mcp_types import jsonrpc_message_adapter
 from pydantic import ValidationError
-from websockets.asyncio.server import ServerConnection
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
+
+# websockets.serve loads the asyncio server lazily, on the first pairing.
+if TYPE_CHECKING:
+    from websockets.asyncio.server import ServerConnection
+
+logger = logging.getLogger(__name__)
 
 COLAB = "https://colab.research.google.com"
 COLAB_ALT_DOMAIN = "https://colab.google.com"
@@ -47,7 +53,7 @@ class ColabWebSocketServer:
         self.token = secrets.token_urlsafe(16)
         self._server = None
 
-    def _validate_authorization(self, websocket: ServerConnection, request: Request):
+    def _validate_authorization(self, websocket: "ServerConnection", request: Request):
         tokens = parse_qs(urlsplit(request.path).query, keep_blank_values=True).get(
             "access_token"
         )
@@ -84,7 +90,7 @@ class ColabWebSocketServer:
                     item.message.model_dump_json(by_alias=True, exclude_none=True)
                 )
 
-    async def _connection_handler(self, ws: ServerConnection):
+    async def _connection_handler(self, ws: "ServerConnection"):
         if self.connection_lock.locked():
             await ws.close(code=1013, reason="Server is busy")
             return
@@ -118,7 +124,7 @@ class ColabWebSocketServer:
                     if isinstance(error, Exception) and not isinstance(
                         error, ConnectionClosed
                     ):
-                        logging.warning(
+                        logger.warning(
                             "Colab connection ended (%s)", type(error).__name__
                         )
 

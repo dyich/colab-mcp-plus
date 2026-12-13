@@ -1,7 +1,7 @@
 # Modified for Colab MCP Plus. Preserve the upstream authors and module name.
 [project]
 name = "colab-mcp-plus"
-version = "1.1.0"
+version = "1.2.0"
 description = "Community Colab browser bridge for Codex, Claude Code and Antigravity"
 readme = "README.md"
 license = "Apache-2.0"
@@ -35,3 +35,6 @@ packages = ["src/colab_mcp"]
 [dependency-groups]
 dev = ["pytest>=8.4.2", "pytest-asyncio>=1.2", "ruff>=0.14.3"]
 commit = ["pre-commit>=4.3.0"]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"

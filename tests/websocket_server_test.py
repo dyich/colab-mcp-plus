@@ -15,11 +15,13 @@
 # Modified for Colab MCP Plus in 2026.
 
 import asyncio
-from colab_mcp.websocket_server import ColabWebSocketServer
-from mcp_types import JSONRPCRequest, JSONRPCResponse
-from mcp.shared.message import SessionMessage
+
 import pytest
 import websockets
+from mcp.shared.message import SessionMessage
+from mcp_types import JSONRPCRequest, JSONRPCResponse
+
+from colab_mcp.websocket_server import ColabWebSocketServer
 
 
 @pytest.mark.asyncio

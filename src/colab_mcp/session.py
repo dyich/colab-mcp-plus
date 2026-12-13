@@ -18,8 +18,9 @@
 import asyncio
 import re
 import webbrowser
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
+import anyio
 import mcp_types as types
 from mcp import ClientSession, MCPError
 from mcp.server.lowlevel.server import Server
@@ -33,16 +34,16 @@ from .websocket_server import (
 )
 
 MAX_SESSIONS = 8
-PAIRING_HELP = (
-    "Click Connect in the Colab tab, then call colab_status. "
-    "The listener stays open if the wait expires."
-)
+NEW_NOTEBOOK = COLAB + "/notebook#create=true"
+SCRATCHPAD = COLAB + SCRATCH_PATH
 
 
-def notebook_target(url):
+def notebook_target(url=None, mode=None):
     """Rebuild a trusted destination before appending any secret."""
+    if url and mode:
+        raise ValueError("Use either notebook_url or mode, not both.")
     if not url:
-        return COLAB + SCRATCH_PATH
+        return SCRATCHPAD if mode == "scratchpad" else NEW_NOTEBOOK
     parsed = urlsplit(url)
     origin = f"{parsed.scheme}://{parsed.netloc}"
     if origin not in (COLAB, COLAB_ALT_DOMAIN) or not parsed.netloc:
@@ -60,6 +61,15 @@ def notebook_target(url):
     account = parse_qs(parsed.query).get("authuser", [""])[0]
     query = "?authuser=" + account if re.fullmatch("[0-9]+", account) else ""
     return origin + path + query
+
+
+def pairing_url(target, socket):
+    # The create flag and pairing data must share ONE fragment. Never put
+    # credentials in the query string or return this URL to the MCP client.
+    parts = urlsplit(target)
+    params = {"create": "true"} if target == NEW_NOTEBOOK else {}
+    params.update(mcpProxyToken=socket.token, mcpProxyPort=socket.port)
+    return urlunsplit(parts._replace(fragment=urlencode(params)))
 
 
 def reply(message, *, error=False, **data):
@@ -89,7 +99,8 @@ class Notebook:
         self.client = None
         self.tools = {}
         self.ready = asyncio.Event()
-        self.open_lock = asyncio.Lock()
+        self.launch_task = None
+        self.phase = "waiting_for_browser"
         self.closed = False
 
     @property
@@ -108,71 +119,121 @@ class Notebook:
             if isinstance(message, types.ToolListChangedNotification):
                 changed.set()
 
+        self.phase = "handshaking"
         try:
             async with ClientSession(
                 reader, writer, message_handler=on_message
             ) as client:
                 async with asyncio.timeout(30):
                     await client.initialize()
+                self.phase = "loading_tools"
                 while True:
                     changed.clear()
                     async with asyncio.timeout(20):
                         self.tools = await browser_tools(client)
                     if self.tools:
                         self.client = client
+                        self.phase = "ready"
                         self.ready.set()
                         await changed.wait()
                     else:
+                        self.phase = "loading_tools"
                         self.ready.clear()
                         await asyncio.sleep(0.5)
         finally:
+            self.phase = "disconnected" if self.client else "handshake_failed"
             self.ready.clear()
             self.client = None
             self.tools = {}
 
-    async def open(self, wait_seconds):
-        async with self.open_lock:
-            if self.closed:
-                return reply("Session was closed. Open a new session.", error=True)
-            if not self.connected and not self.socket.connection_live.is_set():
-                fragment = urlencode(
-                    {
-                        "mcpProxyToken": self.socket.token,
-                        "mcpProxyPort": self.socket.port,
-                    }
+    @property
+    def mode(self):
+        if self.target == NEW_NOTEBOOK:
+            return "new"
+        if self.target == SCRATCHPAD:
+            return "scratchpad"
+        return "existing"
+
+    async def launch(self):
+        try:
+            opened = await asyncio.to_thread(
+                webbrowser.open_new, pairing_url(self.target, self.socket)
+            )
+        except (OSError, webbrowser.Error):
+            opened = False
+        if self.phase == "opening":
+            self.phase = "waiting_for_browser" if opened else "launch_failed"
+
+    def status(self, *, sessions=None):
+        names = sorted(self.tools) if self.connected else []
+        phase = "closed" if self.closed else self.phase
+        if phase == "ready" and not self.connected:
+            phase = "disconnected"
+        if phase == "ready":
+            message = "Connected to Colab. Browser tools: " + ", ".join(names)
+        elif phase == "opening":
+            message = "Starting the local browser. Check colab_status before retrying."
+        elif phase == "launch_failed":
+            message = (
+                "Could not open Colab. Check the default browser on the server's computer. "
+                "If no tab opened, retry open_colab_browser_connection."
+            )
+        elif phase in ("handshaking", "loading_tools"):
+            message = "Browser connected. Waiting for Colab tools. Check colab_status shortly."
+        elif phase == "closed":
+            message = "Session closed. Use a new session to open a notebook."
+        else:
+            message = (
+                "Review the Connect prompt in Colab, then check colab_status. "
+                "The listener stays open."
+            )
+            if self.mode == "new":
+                message += (
+                    " If Colab created a notebook without a prompt, call "
+                    "open_colab_browser_connection with the new clean /drive/ URL "
+                    "in notebook_url and the same session. Never share the fragment."
                 )
-                try:
-                    opened = await asyncio.to_thread(
-                        webbrowser.open_new, self.target + "#" + fragment
-                    )
-                except (OSError, webbrowser.Error):
-                    opened = False
-                if not opened:
-                    return reply(
-                        "Cannot open the browser. Run the server on the browser's computer "
-                        "and configure a default browser before retrying.",
-                        error=True,
-                        result=False,
-                    )
-        if wait_seconds and not self.connected:
-            # Only the event waiter is cancelled on timeout or client cancellation.
+            else:
+                message += (
+                    " If the tab was closed, disconnect_colab before reopening it."
+                )
+        if sessions is not None:
+            message += f" Open sessions: {', '.join(sessions)}."
+        return reply(
+            f"{phase}: {message}",
+            error=sessions is None and phase in ("closed", "launch_failed"),
+            result=self.connected,
+            connected=self.connected,
+            phase=phase,
+            mode=self.mode,
+            tools=names,
+            **({"sessions": sessions} if sessions is not None else {}),
+        )
+
+    async def open(self, wait_seconds):
+        # Assign the task before yielding. Parallel calls and retries reuse it,
+        # even if the first caller times out or cancels while the browser opens.
+        if not self.closed and not self.socket.connection_live.is_set():
+            if self.launch_task is None or self.phase == "launch_failed":
+                self.phase = "opening"
+                self.launch_task = asyncio.create_task(self.launch())
+            if not self.launch_task.done():
+                # Give fast browser failures a chance to be reported immediately.
+                await asyncio.wait({self.launch_task}, timeout=0.2)
+        if wait_seconds and not self.closed and self.phase != "launch_failed":
+            # A timeout cancels only this event waiter, never the listener.
             try:
                 await asyncio.wait_for(self.ready.wait(), wait_seconds)
             except TimeoutError:
                 pass
-        if not self.connected:
-            return reply(PAIRING_HELP, result=False, connected=False)
-        names = sorted(self.tools)
-        return reply(
-            "Connected to Colab. Browser tools: " + ", ".join(names),
-            result=True,
-            connected=True,
-            tools=names,
-        )
+        return self.status()
 
     async def close(self):
         self.closed = True
-        self.ready.set()  # Release any pending open requests.
+        self.ready.set()
+        if self.launch_task and not self.launch_task.done():
+            self.launch_task.cancel()
+            await asyncio.gather(self.launch_task, return_exceptions=True)
         await self.socket.__aexit__(None, None, None)
 
     async def call(self, name, arguments):
@@ -213,7 +274,15 @@ class Notebook:
         try:
             # Preserve rich content, structured results and tool errors. Never replay a write.
             return await client.call_tool(name, arguments, read_timeout_seconds=240)
-        except Exception as exc:
+        except (
+            MCPError,
+            OSError,
+            RuntimeError,
+            ValueError,
+            anyio.EndOfStream,
+            anyio.ClosedResourceError,
+            anyio.BrokenResourceError,
+        ) as exc:
             return reply(
                 f"Colab call interrupted ({type(exc).__name__}). "
                 "Check the notebook before retrying. The action may have completed.",
@@ -227,13 +296,13 @@ class Bridge:
         self.lock = asyncio.Lock()
         self.server = Server(
             "colab-mcp-plus",
-            version="1.1.0",
-            instructions="Connect in the local Colab browser before editing or running cells.",
+            version="1.2.0",
+            instructions="Open once, ask the user to confirm in Colab and check colab_status before editing. Use a fresh session name for a new notebook.",
             on_list_tools=self.list_tools,
             on_call_tool=self.call_tool,
-            get_tool_input_schema=lambda name: TOOLS[name].input_schema
-            if name in TOOLS
-            else None,
+            get_tool_input_schema=lambda name: (
+                TOOLS[name].input_schema if name in TOOLS else None
+            ),
         )
 
     async def list_tools(self, ctx, params):
@@ -249,22 +318,39 @@ class Bridge:
         async with self.lock:
             notebook = self.sessions.get(session)
             if params.name == STATUS:
-                connected = bool(notebook and notebook.connected)
-                names = sorted(notebook.tools) if connected else []
                 active = sorted(self.sessions)
-                state = "Connected" if connected else "Not connected"
-                return reply(
-                    f"{session}: {state}. Open sessions: {', '.join(active) or 'none'}. "
-                    f"Browser tools: {', '.join(names) or 'none'}.",
-                    connected=connected,
-                    tools=names,
-                    sessions=active,
-                )
+                if not notebook:
+                    return reply(
+                        f"{session}: idle. Call open_colab_browser_connection first. "
+                        f"Open sessions: {', '.join(active) or 'none'}.",
+                        phase="idle",
+                        connected=False,
+                        tools=[],
+                        sessions=active,
+                    )
+                return notebook.status(sessions=active)
             if params.name == OPEN:
+                url, mode = args.get("notebook_url"), args.get("mode")
                 try:
-                    target = notebook_target(args.get("notebook_url"))
+                    target = notebook_target(url, mode)
                 except ValueError as exc:
                     return reply(str(exc), error=True)
+                if notebook and (url or mode) and target != notebook.target:
+                    # Colab can consume the fragment while saving a new file.
+                    # Re-pair its Drive URL with fresh credentials, never create again.
+                    if (
+                        notebook.mode != "new"
+                        or not url
+                        or not urlsplit(target).path.startswith("/drive/")
+                        or notebook.socket.connection_live.is_set()
+                    ):
+                        return reply(
+                            "Use a new session name or disconnect_colab first.",
+                            error=True,
+                        )
+                    await notebook.close()
+                    del self.sessions[session]
+                    notebook = None
                 if not notebook:
                     if len(self.sessions) >= MAX_SESSIONS:
                         return reply(
@@ -273,10 +359,6 @@ class Bridge:
                     notebook = Notebook(target)
                     await notebook.socket.__aenter__()
                     self.sessions[session] = notebook
-                elif args.get("notebook_url") and target != notebook.target:
-                    return reply(
-                        "Use a new session name or disconnect_colab first.", error=True
-                    )
             elif not notebook:
                 return reply(
                     "Call open_colab_browser_connection for this session first.",
@@ -289,7 +371,7 @@ class Bridge:
                     "Bridge closed. Colab may still be using runtime resources."
                 )
         if params.name == OPEN:
-            return await notebook.open(args.get("wait_seconds", 15))
+            return await notebook.open(args.get("wait_seconds", 0))
         return await notebook.call(params.name, args)
 
     async def __aenter__(self):
