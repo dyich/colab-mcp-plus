@@ -84,18 +84,14 @@ async def test_second_connection_rejected():
             additional_headers={"Authorization": f"Bearer {server.token}"},
         )
 
-        with pytest.raises(
-            websockets.exceptions.ConnectionClosed,
-            match="Server is busy",
-            check=lambda e: e.rcvd.code == 1013,
-        ):
-            # assert we cannot ping via the second client
-            await client2.ping()
+        await asyncio.wait_for(client2.wait_closed(), 3)
+        assert client2.close_code == 1013
+        assert client2.close_reason == "Server is busy"
 
-        # assert we can ping via the original client
+        # A loopback pong can arrive within a single Windows clock tick.
         pong = await client1.ping()
-        pong_latency = await pong
-        assert pong_latency > 0
+        await asyncio.wait_for(pong, 3)
+        assert server.connection_live.is_set()
         await client1.close()
 
 
