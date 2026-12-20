@@ -1,0 +1,414 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Long runs, duplicate runs and images, against a simulated Colab page."""
+
+import asyncio
+import base64
+import json
+from contextlib import asynccontextmanager
+from unittest.mock import Mock
+
+import pytest
+from mcp_types import CallToolResult, TextContent
+from session_test import call, respond, tab
+
+from colab_mcp.images import MAX_BASE64, MAX_IMAGES, with_images
+from colab_mcp.runs import READ_TIMEOUT, RUN_WAIT, STATUS_CHARS, latest, report
+from colab_mcp.session import Bridge
+from colab_mcp.tools import CLOSE, OPEN, STATUS
+
+PNG = base64.b64encode(b"\x89PNG test").decode()
+
+
+def spec(name, required=(), **properties):
+    return {
+        "name": name,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": list(required),
+        },
+    }
+
+
+RUN = spec("run_code_cell", ["cellId"], cellId={"type": "string"})
+READ = spec(
+    "get_cells",
+    includeOutputs={"type": "boolean"},
+    cellIndexStart={"type": "integer"},
+    cellIndexEnd={"type": "integer"},
+)
+
+
+def stream(text):
+    return {"output_type": "stream", "name": "stdout", "text": [text]}
+
+
+def picture(data=PNG, mime="image/png"):
+    return {
+        "output_type": "display_data",
+        "data": {"text/plain": ["<Fig>"], mime: data},
+    }
+
+
+class Page:
+    """Answers get_cells at once. Answers a run only when the test ends it."""
+
+    def __init__(self, *ids):
+        self.cells = {i: {"id": i, "execution_count": None, "outputs": []} for i in ids}
+        self.waiting = {}
+        self.started = []
+        self.reads = []
+
+    async def serve(self, ws):
+        self.ws = ws
+        async for raw in ws:
+            request = json.loads(raw)
+            if request.get("method") != "tools/call":
+                continue
+            name, args = request["params"]["name"], request["params"]["arguments"]
+            if name == "run_code_cell":
+                self.started.append(args["cellId"])
+                self.waiting[args["cellId"]] = request
+                continue
+            self.reads.append(args)
+            cells = list(self.cells.values())
+            if "cellIndexStart" in args:
+                cells = cells[args["cellIndexStart"] : args["cellIndexEnd"] + 1]
+            if not args.get("includeOutputs"):
+                cells = [{"id": cell["id"]} for cell in cells]
+            await self.answer(request, {"cells": cells})
+
+    async def answer(self, request, payload):
+        content = [{"type": "text", "text": json.dumps(payload)}]
+        await respond(self.ws, request, {"content": content})
+
+    async def end(self, cell_id, *outputs):
+        cell = self.cells[cell_id]
+        cell["outputs"] += outputs
+        cell["execution_count"] = 1
+        await self.answer(self.waiting.pop(cell_id), {"outputs": cell["outputs"]})
+
+
+@asynccontextmanager
+async def serving(notebook, page, offered=(RUN, READ)):
+    async with tab(notebook, offered=list(offered)) as ws:
+        task = asyncio.create_task(page.serve(ws))
+        try:
+            yield page
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.fixture
+def browser(monkeypatch):
+    monkeypatch.setattr("webbrowser.open_new", Mock(return_value=True))
+
+
+@asynccontextmanager
+async def notebook(*ids, offered=(RUN, READ)):
+    async with asyncio.timeout(20), Bridge() as bridge:
+        await call(bridge, OPEN)
+        async with serving(bridge.sessions["default"], Page(*ids), offered) as page:
+            yield bridge, page
+
+
+def body(result):
+    assert not result.is_error and result.structured_content is None
+    return json.loads(result.content[0].text)
+
+
+async def status(bridge, cell_id, **kwargs):
+    return body(await call(bridge, "cell_status", cellId=cell_id, **kwargs))
+
+
+@pytest.mark.asyncio
+async def test_long_run_reports_progress_then_result(browser):
+    async with notebook("other", "a") as (bridge, page):
+        page.cells["a"]["outputs"] = [stream("step 1\n")]
+        first = body(await call(bridge, "run_code_cell", cellId="a", timeout=1))
+        assert first["state"] == "running" and "Do not run" in first["message"]
+        assert first["outputs"][0]["text"] == "step 1\n"
+        # Only the requested cell's outputs are transferred.
+        assert page.reads[-1]["cellIndexStart"] == page.reads[-1]["cellIndexEnd"] == 1
+        state = (await call(bridge, STATUS)).structured_content
+        assert state["running"] == ["a"] and state["connected"]
+
+        waiting = asyncio.create_task(status(bridge, "a", wait_seconds=10))
+        await asyncio.sleep(0.1)
+        assert not waiting.done()
+        await page.end("a", stream("step 2\n"))
+        done = await waiting
+        assert done["state"] == "finished"
+        assert [o["text"] for o in done["outputs"]] == ["step 1\n", "step 2\n"]
+        assert page.started == ["a"]
+        assert bridge.sessions["default"].runs["a"].task is None
+        assert "running" not in (await call(bridge, STATUS)).structured_content
+
+
+@pytest.mark.asyncio
+async def test_slow_progress_read_keeps_run_alive(browser, monkeypatch):
+    assert RUN_WAIT + READ_TIMEOUT < 60
+    async with notebook("a") as (bridge, page):
+        book = bridge.sessions["default"]
+        with monkeypatch.context() as patch:
+            patch.setattr("colab_mcp.session.RUN_WAIT", 0.1)
+            patch.setattr("colab_mcp.session.READ_TIMEOUT", 0.1)
+            blocked = asyncio.Event()
+
+            async def slow_read(cell_id):
+                await blocked.wait()
+
+            patch.setattr(book, "read_cell", slow_read)
+            async with asyncio.timeout(3):
+                result = body(await call(bridge, "run_code_cell", cellId="a"))
+                assert (
+                    result["state"] == "running" and "unavailable" in result["message"]
+                )
+                again = body(await call(bridge, "execute_cell", cellId="a"))
+                assert "Not started again" in again["message"]
+        assert page.started == ["a"]
+        await page.end("a", stream("done"))
+        assert (await status(bridge, "a", wait_seconds=5))["state"] == "finished"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rpc_error", [False, True])
+async def test_rejected_run_never_reports_previous_success(browser, rpc_error):
+    async with notebook("a") as (bridge, page):
+        page.cells["a"].update(execution_count=7, outputs=[stream("old output")])
+        running = asyncio.create_task(call(bridge, "run_code_cell", cellId="a"))
+        while not page.waiting:
+            await asyncio.sleep(0.01)
+        request = page.waiting.pop("a")
+        if rpc_error:
+            await page.ws.send(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "error": {"code": -32602, "message": "Rejected"},
+                    }
+                )
+            )
+        else:
+            await respond(page.ws, request, {"content": [], "isError": True})
+        assert (await running).is_error
+        current = await status(bridge, "a")
+        assert current["state"] == "error" and "outputs" not in current
+
+
+@pytest.mark.asyncio
+async def test_short_run_returns_colab_result(browser):
+    async with notebook("a") as (bridge, page):
+        run = asyncio.create_task(call(bridge, "execute_cell", cellId="a"))
+        while not page.waiting:
+            await asyncio.sleep(0.01)
+        await page.end("a", stream("hi\n"))
+        assert body(await run) == {"outputs": [stream("hi\n")]}
+        assert page.reads == []
+
+
+@pytest.mark.asyncio
+async def test_active_cell_is_never_started_twice(browser):
+    async with notebook("a") as (bridge, page):
+        await call(bridge, "run_code_cell", cellId="a", timeout=1)
+        again = await asyncio.gather(
+            *(call(bridge, "run_code_cell", cellId="a") for _ in range(3))
+        )
+        assert all("Not started again" in body(r)["message"] for r in again)
+        assert page.started == ["a"]
+        await page.end("a")
+        await status(bridge, "a", wait_seconds=5)
+        # A finished cell can run again.
+        await call(bridge, "run_code_cell", cellId="a", timeout=1)
+        assert page.started == ["a", "a"]
+
+
+@pytest.mark.asyncio
+async def test_queued_cell_waits_for_the_earlier_one(browser):
+    async with notebook("a", "b") as (bridge, page):
+        await call(bridge, "run_code_cell", cellId="a", timeout=1)
+        queued = body(await call(bridge, "run_code_cell", cellId="b", timeout=1))
+        assert queued["state"] == "queued" and queued["outputs"] == []
+        await page.end("a")
+        await status(bridge, "a", wait_seconds=5)
+        assert (await status(bridge, "b"))["state"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_client_call_keeps_the_run(browser):
+    async with notebook("a") as (bridge, page):
+        run = asyncio.create_task(call(bridge, "run_code_cell", cellId="a"))
+        while not page.waiting:
+            await asyncio.sleep(0.01)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        assert (await status(bridge, "a"))["state"] == "running"
+        await page.end("a", {"output_type": "error", "ename": "E", "evalue": "boom"})
+        failed = await status(bridge, "a", wait_seconds=5)
+        assert failed["state"] == "error" and failed["outputs"][0]["evalue"] == "boom"
+
+
+@pytest.mark.asyncio
+async def test_lost_connection_is_not_reported_as_finished(browser):
+    async with asyncio.timeout(20), Bridge() as bridge:
+        await call(bridge, OPEN)
+        book, page = bridge.sessions["default"], Page("a")
+        async with serving(book, page):
+            await call(bridge, "run_code_cell", cellId="a", timeout=1)
+        assert (await call(bridge, "cell_status", cellId="a")).is_error
+        async with serving(book, page):
+            assert (await status(bridge, "a"))["state"] == "unknown"
+            page.cells["a"]["execution_count"] = 3
+            assert (await status(bridge, "a"))["state"] == "finished"
+
+
+@pytest.mark.asyncio
+async def test_disconnect_while_waiting_for_status(browser):
+    async with asyncio.timeout(20), Bridge() as bridge:
+        await call(bridge, OPEN)
+        async with serving(bridge.sessions["default"], Page("a")):
+            await call(bridge, "run_code_cell", cellId="a", timeout=1)
+            waiting = asyncio.create_task(
+                call(bridge, "cell_status", cellId="a", wait_seconds=10)
+            )
+            await asyncio.sleep(0.1)
+        result = await waiting
+        assert result.is_error and "reconnecting" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_cells_this_server_did_not_run(browser):
+    async with notebook("a") as (bridge, page):
+        assert (await status(bridge, "a"))["state"] == "not_run"
+        page.cells["a"]["outputs"] = [stream("x")]
+        assert (await status(bridge, "a"))["state"] == "unknown"
+        page.cells["a"]["execution_count"] = 2
+        assert (await status(bridge, "a", wait_seconds=60))["state"] == "finished"
+        assert (await call(bridge, "cell_status", cellId="gone")).is_error
+        assert (await call(bridge, "cell_status")).is_error
+
+
+@pytest.mark.asyncio
+async def test_frontend_without_outputs_keeps_the_result(browser):
+    async with notebook("a", offered=(RUN, spec("get_cells"))) as (bridge, page):
+        running = body(await call(bridge, "run_code_cell", cellId="a", timeout=1))
+        assert running["state"] == "running" and "outputs" not in running
+        await page.end("a", stream("late"))
+        done = await status(bridge, "a", wait_seconds=5)
+        assert done == {"outputs": [stream("late")]}
+        assert (await call(bridge, "cell_status", cellId="b")).is_error
+
+
+@pytest.mark.asyncio
+async def test_disconnect_during_a_run_ends_cleanly(browser):
+    async with asyncio.timeout(20), Bridge() as bridge:
+        await call(bridge, OPEN)
+        book = bridge.sessions["default"]
+        async with serving(book, Page("a")) as page:
+            run = asyncio.create_task(call(bridge, "run_code_cell", cellId="a"))
+            while not page.waiting:
+                await asyncio.sleep(0.01)
+            task = book.runs["a"].task
+            await call(bridge, CLOSE)
+            assert (await run).is_error
+        assert task.done() and not book.runs["a"].active
+
+
+@pytest.mark.asyncio
+async def test_images_reach_the_client_as_images(browser):
+    async with notebook("a") as (bridge, page):
+        run = asyncio.create_task(call(bridge, "run_code_cell", cellId="a"))
+        while not page.waiting:
+            await asyncio.sleep(0.01)
+        await page.end("a", picture(PNG[:4] + "\n" + PNG[4:] + "\n"))
+        for result in (await run, await call(bridge, "cell_status", cellId="a")):
+            assert [c.type for c in result.content] == ["text", "image"]
+            assert result.content[1].data == PNG
+            assert PNG[:4] not in result.content[0].text
+            assert "[image 1 attached]" in result.content[0].text
+
+
+def convert(*outputs, **kwargs):
+    text = json.dumps({"outputs": list(outputs)})
+    return with_images(CallToolResult(content=[TextContent(text=text)], **kwargs))
+
+
+def test_image_limits_and_damage():
+    many = convert(*[picture()] * (MAX_IMAGES + 2))
+    assert sum(c.type == "image" for c in many.content) == MAX_IMAGES
+    assert "not attached" in many.content[0].text
+    for data, note in (("@@", "unreadable"), ("A" * (MAX_BASE64 + 4), "too large")):
+        result = convert(picture(data))
+        assert len(result.content) == 1 and note in result.content[0].text
+    assert convert(picture(mime="image/jpeg")).content[1].mime_type == "image/jpeg"
+    both = convert(picture(), structured_content={"outputs": []}, is_error=True)
+    assert both.structured_content is None and both.is_error
+    plain = CallToolResult(content=[TextContent(text="image/png, not JSON")])
+    assert with_images(plain) is plain
+
+
+def test_image_mime_in_source_preserves_structured_data():
+    cells = {"cells": [{"id": "a", "source": ["print('image/png')"]}]}
+    result = CallToolResult(
+        content=[TextContent(text=json.dumps(cells))], structured_content=cells
+    )
+    assert with_images(result) is result
+
+
+def test_images_in_structured_only_and_list_results():
+    cells = [{"id": "a", "outputs": [picture([PNG[:4], PNG[4:]])]}]
+    structured = CallToolResult(content=[], structured_content={"cells": cells})
+    listed = CallToolResult(content=[TextContent(text=json.dumps(cells))])
+    for original in (structured, listed):
+        converted = with_images(original)
+        assert converted.structured_content is None
+        assert converted.content[1].data == PNG
+        assert PNG[:4] not in converted.content[0].text
+    assert structured.structured_content["cells"] == cells
+    assert "unreadable" in convert(picture([None])).content[0].text
+
+
+def test_status_distinguishes_omitted_images_and_bounds_error_text():
+    cell = {
+        "outputs": [picture()] * 4
+        + [{"output_type": "error", "ename": "E", "evalue": "x" * 50000}]
+    }
+    failed = report("a", "error", cell=cell)
+    assert len(failed.content) == 4
+    assert "unreadable" not in failed.content[0].text
+    error = body(failed)["outputs"][-1]
+    assert error["evalue"].count("x") == STATUS_CHARS - len(error["ename"])
+    assert "characters omitted" in error["evalue"]
+    progress = report("a", "running", cell={"outputs": [picture()] * 4})
+    assert "earlier image omitted" in progress.content[0].text
+    assert len(progress.content) == 4
+
+
+def test_latest_output_is_short_and_says_what_is_missing():
+    bar = stream("".join(f"\r{i}%" for i in range(101)) + "\n\x1b[31mred\x1b[0m\r\n")
+    assert latest([bar])[0][0]["text"] == "100%\nred\n"
+    items, skipped = latest(
+        [stream("old"), stream("x" * 50), stream("y" * 8)], limit=20
+    )
+    assert skipped == 1 and items[1]["text"] == "y" * 8
+    assert items[0]["text"] == "[38 earlier characters omitted]\n" + "x" * 12
+    table = {
+        "output_type": "execute_result",
+        "data": {"text/plain": ["a"], "text/html": ["<table>"]},
+    }
+    assert latest([table])[0] == [
+        {
+            "output_type": "execute_result",
+            "data": {"text/plain": "a"},
+            "omitted_types": ["text/html"],
+        }
+    ]
+    pictures, _ = latest([picture("1"), picture("2"), picture("3")], images=2)
+    assert [p["data"]["image/png"] for p in pictures] == [
+        "[earlier image omitted]",
+        "2",
+        "3",
+    ]

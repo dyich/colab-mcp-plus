@@ -7,6 +7,7 @@ from mcp_types import Tool, ToolAnnotations
 OPEN = "open_colab_browser_connection"
 STATUS = "colab_status"
 CLOSE = "disconnect_colab"
+CELL_STATUS = "cell_status"
 SESSION = {
     "type": "string",
     "pattern": r"^[A-Za-z0-9_-]{1,48}(?![\s\S])",
@@ -25,12 +26,13 @@ TIMEOUT = {
     "type": "integer",
     "minimum": 1,
     "maximum": MAX_CALL_TIMEOUT,
-    "description": "Seconds to wait for the cell result. A timeout does not guarantee execution stopped.",
+    "description": "By ID, wait this many seconds before returning progress (default 50). "
+    "Legacy runs by index use the server timeout by default and cannot report progress.",
 }
 
 
 def tool(name, description, properties=None, required=()):
-    read_only = name in (STATUS, "get_cells")
+    read_only = name in (STATUS, CELL_STATUS, "get_cells")
     return Tool(
         name=name,
         description=description,
@@ -101,18 +103,36 @@ TOOLS = {
         ),
         tool(
             "run_code_cell",
-            "Execute an existing code cell by its Colab cell ID.",
+            "Execute a code cell by ID. For running or queued, follow the same cellId "
+            "with cell_status. Do not run the cell again to check progress.",
             {"cellId": CELL_ID, "timeout": TIMEOUT},
             ["cellId"],
         ),
         tool(
             "execute_cell",
-            "Execute a cell by ID or, on legacy frontends, by zero-based index. Supply exactly one.",
+            "Execute a cell by ID or, on legacy frontends, by zero-based index. Supply exactly one. "
+            "For running or queued, follow the same cellId with cell_status.",
             {
                 "cellId": CELL_ID,
                 "cellIndex": {"type": "integer", "minimum": 0},
                 "timeout": TIMEOUT,
             },
+        ),
+        tool(
+            CELL_STATUS,
+            "Check one cell without running it. Returns its state (queued, running, finished, "
+            "error, not_run or unknown) and latest output, also while it runs.",
+            {
+                "cellId": CELL_ID,
+                "wait_seconds": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 1800,
+                    "description": "Seconds to wait for a run started here (default 0). "
+                    "Allow up to 5 more seconds to read output. Use 50 or less for a 60-second client timeout.",
+                },
+            },
+            ["cellId"],
         ),
         tool(
             "delete_cell",

@@ -86,7 +86,9 @@ async def main_async():
         "--call-timeout",
         type=int,
         default=DEFAULT_CALL_TIMEOUT,
-        help="Seconds to wait for browser tool calls (default: %(default)s)",
+        help="Seconds to wait for edits, reads and legacy runs by index "
+        "(default: %(default)s). Runs by ID return progress after 50 seconds "
+        "unless a timeout is supplied.",
     )
     parser.add_argument(
         "-l", "--log", type=Path, help="Optional diagnostic log directory"

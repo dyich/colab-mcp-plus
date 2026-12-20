@@ -98,7 +98,7 @@ startup_timeout_sec = 30
 tool_timeout_sec = 300
 ```
 
-If you used the desktop app, check the existing server section in the same file. [Codex defaults to 60 seconds per tool call](https://developers.openai.com/codex/mcp/). Set `tool_timeout_sec = 300` there to allow for the bridge's 240-second default. Keep your existing server name.
+If you used the desktop app, keep your existing server name. The optional `tool_timeout_sec = 300` allows extra time for slow reads and edits. [Long-running cells](#long-running-cells) started by ID can report progress within a 60-second client timeout.
 
 ### Claude Code
 
@@ -181,19 +181,30 @@ If no file was created, first make one at [colab.new](https://colab.new/) in the
 
 ### Long-running cells
 
-The bridge waits 240 seconds by default for a browser tool result. Pass `--call-timeout 900` to the server for a different default, or pass `timeout=900` to `run_code_cell` or `execute_cell` for one call. Both settings take 1–86,400 whole seconds. Set the client's timeout higher, for example `tool_timeout_sec = 960` in Codex for a 900-second call. This is separate from the initial pairing wait.
+Run by `cellId` to follow a long job. For example, ask your assistant to make these MCP calls, replacing `CELL_ID` with the ID from `get_cells`.
 
-If a call times out or disconnects, check the notebook before retrying. The bridge never replays an operation. Large outputs can exceed the 16 MiB incoming WebSocket message limit. Reduce the displayed output or save it to a file in the runtime.
+1. Call `run_code_cell(session="report", cellId="CELL_ID")` once. A quick run returns its result directly. After 50 seconds, an unfinished run returns `running` or `queued` with available output.
+2. While either state persists, call `cell_status(session="report", cellId="CELL_ID", wait_seconds=45)`. Omit `wait_seconds` for an immediate check. The wait accepts 0–1,800 seconds and ends early when a tracked run completes. Allow up to 5 extra seconds for output reads. A slow read can leave the progress report without output.
+3. Check the result for `finished` or `error`. If you get `unknown` or `not_run`, inspect the tab before retrying. A browser-started cell with no output can look unstarted. The bridge infers state from its own requests, outputs and Colab's execution number.
+
+Keep the tab and server open. Repeating a run by ID within the same session while it is active returns progress. A client timeout or cancellation does not stop the cell. Use the Colab tab to interrupt it. After a disconnect or restart, tracking may be lost. Use `colab_status` for tracked IDs and `cell_status` to inspect a cell.
+
+Both `run_code_cell` and `execute_cell` accept `timeout` to change the initial wait by ID. The server option `--call-timeout` (default 240 seconds) applies to ordinary reads, edits and legacy runs by `cellIndex`. Index-based runs support a per-call timeout but have no progress tracking or duplicate protection. Both timeout options accept 1–86,400 whole seconds. Pairing has a separate wait.
+
+### Output and images
+
+On tabs that support reading outputs, `cell_status` summarizes the latest 4,000 characters and three images. On older tabs, the bridge can return the original result from memory when a tracked run completes. PNG and JPEG figures are sent as MCP image blocks, up to 10 per regular result and 5,000,000 base64 characters per image. SVG and interactive plots are not converted. The 16 MiB WebSocket limit applies **before** summarization. Reduce the displayed output or save large results in the runtime.
 
 ### Tool compatibility
 
-The client can list all 11 tools before pairing. Check `colab_status` for the operations the paired Colab tab offers.
+The client can list all 12 tools before pairing. Check `colab_status` for the operations the paired Colab tab offers.
 
 | Tools | Purpose |
 | --- | --- |
 | `open_colab_browser_connection`, `colab_status`, `disconnect_colab` | Start, inspect or close a session |
 | `get_cells`, `add_code_cell`, `add_text_cell`, `update_cell` | Read, insert or replace cells. Updating replaces the entire cell content. |
 | `run_code_cell`, `execute_cell` | Run by `cellId`. On compatible frontends, `execute_cell` also accepts a zero-based `cellIndex`. Supply one identifier. |
+| `cell_status` | Inspect a cell by ID, optionally waiting for a tracked run to finish. |
 | `move_cell`, `delete_cell` | Move or remove a cell by ID |
 
 Omit `cellIndex` or pass `-1` to append a code or Markdown cell. When Colab requires an index, the bridge reads `get_cells` first. If it cannot determine the position, no edit is sent. An explicit zero-based index skips the lookup. For `move_cell`, `-1` selects the last existing position.
@@ -327,7 +338,7 @@ startup_timeout_sec = 30
 tool_timeout_sec = 300
 ```
 
-通过桌面应用添加服务后，也可以在上面的配置文件中找到已有服务，保留原服务名。[Codex 默认每次工具调用等待 60 秒](https://developers.openai.com/codex/mcp/)。建议在该服务下设置 `tool_timeout_sec = 300`，给桥接服务默认的 240 秒留出余量。
+通过桌面应用添加服务后，也可以在上面的配置文件中找到已有服务，保留原服务名。示例中的 `tool_timeout_sec = 300` 是可选配置，给较慢的读取和编辑操作留出余量。按 ID [运行耗时较长的单元格](#运行耗时较长的单元格)时，客户端超时设为 60 秒也能分次查看进度。
 
 #### 配置 Claude Code
 
@@ -410,9 +421,19 @@ open_colab_browser_connection(session="report", notebook_url="https://colab.rese
 
 ### 运行耗时较长的单元格
 
-服务默认等待浏览器工具返回结果 240 秒。启动参数 `--call-timeout 900` 可修改默认值，也可以只给某一次 `run_code_cell` 或 `execute_cell` 传入 `timeout=900`。两种设置都接受 1 至 86,400 的整数秒。客户端的调用超时要留出余量，例如等待 900 秒时，可在 Codex 中设置 `tool_timeout_sec = 960`。配对等待时间 `wait_seconds` 单独计算。
+长任务请按 `cellId` 运行。让助手按下面的顺序调用工具，把 `CELL_ID` 换成 `get_cells` 返回的实际 ID。
 
-超时或断开后先检查笔记本，服务不会自动重跑。单条 WebSocket 入站消息上限为 16 MiB，过大的输出可能断开连接。可以减少显示内容，或把结果保存到运行时的文件里。
+1. 调用一次 `run_code_cell(session="report", cellId="CELL_ID")`。短任务直接返回结果。如果 50 秒后还没结束，会返回 `running`（运行中）或 `queued`（排队中）及当前可读的输出。
+2. 仍在运行或排队时，用 `cell_status(session="report", cellId="CELL_ID", wait_seconds=45)` 继续查看。省略 `wait_seconds` 会立即查询。可以指定等待 0 至 1,800 秒，服务跟踪的任务结束后会提前返回。给读取输出额外留出最多 5 秒，读取过慢时可能只返回状态。
+3. 看到 `finished`（完成）或 `error`（出错）后检查结果。遇到 `unknown`（无法确认）或 `not_run`（没有运行记录）时，先查看 Colab 页面再决定是否重跑。服务根据本次会话的请求、输出和执行编号推断状态。在网页上刚启动、还没输出的单元格也可能显示为 `not_run`。
+
+请保持标签页和服务开启。在同一会话中重复请求运行仍在执行的同一 ID，只会返回进度。客户端超时或取消等待后，代码可以继续执行。要中止代码，请在 Colab 页面操作。断线或服务重启后可能丢失跟踪记录。可用 `colab_status` 查看正在跟踪的 ID，用 `cell_status` 查看单元格。
+
+按 ID 运行时，`run_code_cell` 和 `execute_cell` 的 `timeout` 参数可调整首次等待时间。启动参数 `--call-timeout` 默认 240 秒，适用于普通读取、编辑和旧版按 `cellIndex` 运行的操作。按索引运行可单独指定 `timeout`，但不支持进度跟踪和防重复运行。两种超时参数都接受 1 至 86,400 的整数秒。配对等待时间单独计算。
+
+### 输出与图片
+
+如果 Colab 页面支持读取输出，`cell_status` 会摘要返回最近约 4,000 个字符和 3 张图片。较旧的页面不支持读取输出时，服务可在跟踪的任务结束后从内存返回原始结果。PNG 和 JPEG 会作为 MCP 图片直接返回，常规结果最多附 10 张，每张图片的 Base64 编码上限为 5,000,000 个字符。SVG 和交互式图表不转换。单条 WebSocket 入站消息的 16 MiB 上限在摘要处理前生效，输出太大时请减少显示内容，或将结果保存到运行时文件。
 
 ### 常见问题
 
@@ -427,7 +448,7 @@ open_colab_browser_connection(session="report", notebook_url="https://colab.rese
 | `handshake_failed` 或 `disconnected` | 尝试在原标签页重连。若之前通过已保存的链接打开，标签页关闭后可用原会话名再次调用打开工具。新建的笔记本请用保存后的 Drive 链接恢复。 |
 | 编辑或执行中途超时 | 先检查笔记本，操作可能已经完成，直接重试可能导致重复执行。 |
 
-客户端在配对前即可列出 [11 个工具](#tool-compatibility)，配对后可用的操作取决于 Colab 页面。GPU 选择、计算资源释放和文件传输请在 Colab 中处理。[已知问题与解决办法](ISSUES.md)
+客户端在配对前即可列出 [12 个工具](#tool-compatibility)，配对后可用的操作取决于 Colab 页面。GPU 选择、计算资源释放和文件传输请在 Colab 中处理。[已知问题与解决办法](ISSUES.md)
 
 ### 更新与卸载
 

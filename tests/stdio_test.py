@@ -79,6 +79,7 @@ async def test_legacy_client_snapshot(client, version):
             "update_cell",
             "run_code_cell",
             "execute_cell",
+            "cell_status",
         } <= tools.keys()
         assert all(s["type"] == "object" and "properties" in s for s in tools.values())
         answer = await request(
@@ -111,6 +112,8 @@ async def test_versionless_list_without_initialization():
         tools = {tool["name"]: tool for tool in result["tools"]}
         assert "add_code_cell" in tools
         assert tools["colab_status"]["annotations"]["readOnlyHint"]
+        assert tools["cell_status"]["annotations"]["readOnlyHint"]
+        assert tools["cell_status"]["inputSchema"]["required"] == ["cellId"]
         assert tools["delete_cell"]["annotations"]["destructiveHint"]
         assert "timeout" in tools["run_code_cell"]["inputSchema"]["properties"]
         result = await request(

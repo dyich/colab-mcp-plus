@@ -675,11 +675,11 @@ async def test_timeout_and_disconnect_do_not_retry(browser):
             notebook.client.call_tool = rpc
             timed = await call(bridge, "run_code_cell", cellId="abc", timeout=1200)
             rpc.assert_awaited_once_with(
-                "run_code_cell", {"cellId": "abc"}, read_timeout_seconds=1200
+                "run_code_cell", {"cellId": "abc"}, read_timeout_seconds=86400
             )
             closed = await call(bridge, "execute_cell", cellId="abc")
             rpc.assert_awaited_with(
-                "run_code_cell", {"cellId": "abc"}, read_timeout_seconds=710
+                "run_code_cell", {"cellId": "abc"}, read_timeout_seconds=86400
             )
             assert rpc.await_count == 2
             assert "1200s" in timed.content[0].text

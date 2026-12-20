@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 import webbrowser
 from importlib.metadata import version
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit, urlunsplit
@@ -28,7 +29,18 @@ import mcp_types as types
 from mcp import ClientSession, MCPError
 from mcp.server.lowlevel.server import Server
 
-from .tools import CLOSE, DEFAULT_CALL_TIMEOUT, OPEN, STATUS, TOOLS, argument_error
+from .images import with_images
+from .runs import READ_TIMEOUT, RUN_WAIT, Run, report, state_of
+from .tools import (
+    CELL_STATUS,
+    CLOSE,
+    DEFAULT_CALL_TIMEOUT,
+    MAX_CALL_TIMEOUT,
+    OPEN,
+    STATUS,
+    TOOLS,
+    argument_error,
+)
 from .websocket_server import (
     COLAB,
     COLAB_ALT_DOMAIN,
@@ -42,6 +54,15 @@ TOOL_DISCOVERY_TIMEOUT = 60
 NEW_NOTEBOOK = COLAB + "/notebook#create=true"
 SCRATCHPAD = COLAB + SCRATCH_PATH
 logger = logging.getLogger(__name__)
+CALL_ERRORS = (
+    MCPError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    anyio.EndOfStream,
+    anyio.ClosedResourceError,
+    anyio.BrokenResourceError,
+)
 
 
 def github_path(path):
@@ -109,7 +130,7 @@ def reply(message, *, error=False, **data):
     )
 
 
-def cell_count(result):
+def cell_list(result):
     """Read Colab's cell list without mistaking an error for an empty notebook."""
     if result.is_error:
         return None
@@ -123,7 +144,7 @@ def cell_count(result):
                 return None
     cells = data.get("cells") if isinstance(data, dict) else data
     if isinstance(cells, list) and all(isinstance(cell, dict) for cell in cells):
-        return len(cells)
+        return cells
     return None
 
 
@@ -144,6 +165,7 @@ class Notebook:
         self.target = target
         self.call_timeout = call_timeout
         self.edit_lock = asyncio.Lock()
+        self.runs = {}
         self.socket = ColabWebSocketServer(on_connect=self.serve_browser)
         self.client = None
         self.tools = {}
@@ -262,6 +284,9 @@ class Notebook:
                 message += (
                     " If the tab was closed, disconnect_colab before reopening it."
                 )
+        running = [key for key, run in self.runs.items() if run.active]
+        if running:
+            message += f" Running or queued cells: {', '.join(running)}."
         if sessions is not None:
             message += f" Open sessions: {', '.join(sessions)}."
         return reply(
@@ -274,6 +299,7 @@ class Notebook:
             phase=phase,
             mode=self.mode,
             tools=names,
+            **({"running": running} if running else {}),
             **({"sessions": sessions} if sessions is not None else {}),
         )
 
@@ -303,12 +329,134 @@ class Notebook:
             self.launch_task.cancel()
             await asyncio.gather(self.launch_task, return_exceptions=True)
         await self.socket.__aexit__(None, None, None)
+        tasks = [run.task for run in self.runs.values() if run.active]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    @property
+    def reads_outputs(self):
+        tool = self.tools.get("get_cells")
+        return bool(tool) and "includeOutputs" in tool.input_schema.get(
+            "properties", {}
+        )
+
+    async def run_cell(self, client, name, arguments, wait):
+        """Start a run once. Hand back progress if it outlasts this call."""
+        cell_id = arguments["cellId"]
+        run = self.runs.get(cell_id)
+        if run and run.active:
+            return await self.cell_status(
+                cell_id, note="Not started again, because an earlier run is active."
+            )
+        run = self.runs[cell_id] = Run()
+        keep_result = not self.reads_outputs
+
+        async def execute():
+            try:
+                result = await client.call_tool(
+                    name, arguments, read_timeout_seconds=MAX_CALL_TIMEOUT
+                )
+                run.failed = bool(result.is_error)
+                return result
+            except MCPError as exc:
+                # A rejected request can leave a previous execution number in Colab.
+                run.failed = exc.code not in (
+                    types.CONNECTION_CLOSED,
+                    types.REQUEST_TIMEOUT,
+                )
+                raise
+            finally:
+                run.ended = time.monotonic()
+
+        def release(task):
+            if task.cancelled() or task.exception() or not keep_result:
+                run.task = None  # Colab keeps the output. Free it here.
+
+        task = run.task = asyncio.create_task(execute())
+        task.add_done_callback(release)
+        # Neither this timeout nor a cancelled client request stops the task.
+        await asyncio.wait({task}, timeout=wait)
+        if task.cancelled():
+            return self.status()
+        if task.done():
+            return with_images(task.result())
+        return await self.cell_status(cell_id)
+
+    async def read_cell(self, cell_id):
+        """Fetch one cell with its outputs, and no other cell's."""
+        # Hold on to both. A disconnect clears them between the two reads.
+        client, fields = self.client, self.tools["get_cells"].input_schema["properties"]
+        listing = await client.call_tool(
+            "get_cells", {}, read_timeout_seconds=READ_TIMEOUT
+        )
+        ids = [cell.get("id") for cell in cell_list(listing) or []]
+        if cell_id not in ids:
+            return None
+        arguments = {"includeOutputs": True}
+        if {"cellIndexStart", "cellIndexEnd"} <= fields.keys():
+            index = ids.index(cell_id)
+            arguments |= {"cellIndexStart": index, "cellIndexEnd": index}
+        result = await client.call_tool(
+            "get_cells", arguments, read_timeout_seconds=READ_TIMEOUT
+        )
+        # The cell may have moved between the two reads.
+        cells = cell_list(result) or []
+        return next((cell for cell in cells if cell.get("id") == cell_id), None)
+
+    async def cell_status(self, cell_id, wait_seconds=0, note=None):
+        run = self.runs.get(cell_id)
+        if run and run.active and wait_seconds:
+            await asyncio.wait({run.task}, timeout=wait_seconds)
+            if not self.connected:
+                return self.status()
+        cell = None
+        if self.reads_outputs:
+            try:
+                # Slow progress reads must not turn a long run into a client timeout.
+                async with asyncio.timeout(READ_TIMEOUT):
+                    cell = await self.read_cell(cell_id)
+            except CALL_ERRORS as exc:
+                if not self.connected:
+                    return self.status()
+                if not run or not (run.active or run.failed):
+                    return self.failure(exc, READ_TIMEOUT)
+            if cell is None and run and run.active:
+                note = " ".join(filter(None, (note, "Latest output unavailable.")))
+            elif cell is None and not (run and run.failed):
+                return reply(
+                    "Cannot find this cell. Check get_cells for its current ID.",
+                    error=True,
+                )
+        elif run and run.task and not run.active:
+            return with_images(run.task.result())
+        elif not run:
+            return reply(
+                "This Colab frontend cannot return outputs. Look at the Colab tab.",
+                error=True,
+            )
+        earlier = bool(run) and any(
+            other.active and other.started < run.started for other in self.runs.values()
+        )
+        state = state_of(run, cell, earlier)
+        if run and run.failed and state != "error":
+            # Do not attribute stale output from a previous run to this failure.
+            return report(cell_id, "error", run, note="Colab reported a tool error.")
+        return report(cell_id, state, run, cell, note)
 
     async def call(self, name, arguments):
         client = self.client
         if not self.connected or not client:
             return reply(self.status().content[0].text, error=True)
-        timeout = arguments.pop("timeout", self.call_timeout)
+        if name == CELL_STATUS:
+            try:
+                return await self.cell_status(
+                    arguments["cellId"], arguments.get("wait_seconds", 0)
+                )
+            except CALL_ERRORS as exc:
+                return self.failure(exc, READ_TIMEOUT)
+        by_id = "cellId" in arguments and name in ("execute_cell", "run_code_cell")
+        timeout = arguments.pop("timeout", RUN_WAIT if by_id else self.call_timeout)
         if name in ("execute_cell", "run_code_cell"):
             for candidate in dict.fromkeys((name, "run_code_cell", "execute_cell")):
                 if candidate not in self.tools:
@@ -339,13 +487,16 @@ class Notebook:
         if missing:
             return reply("Colab requires: " + ", ".join(sorted(missing)), error=True)
         try:
+            if by_id:
+                return await self.run_cell(client, name, arguments, timeout)
             if append:
                 count = None
                 if "get_cells" in self.tools:
                     result = await client.call_tool(
                         "get_cells", {}, read_timeout_seconds=timeout
                     )
-                    count = cell_count(result)
+                    cells = cell_list(result)
+                    count = None if cells is None else len(cells)
                 if count is None or (name == "move_cell" and count == 0):
                     return reply(
                         "Cannot determine the last position. Supply a nonnegative "
@@ -358,8 +509,15 @@ class Notebook:
                     )
                 arguments["cellIndex"] = count - 1 if name == "move_cell" else count
             # Preserve rich content, structured results and tool errors. Never replay a write.
-            return await client.call_tool(name, arguments, read_timeout_seconds=timeout)
-        except MCPError as exc:
+            result = await client.call_tool(
+                name, arguments, read_timeout_seconds=timeout
+            )
+            return with_images(result)
+        except CALL_ERRORS as exc:
+            return self.failure(exc, timeout)
+
+    def failure(self, exc, timeout):
+        if isinstance(exc, MCPError):
             if exc.code == types.REQUEST_TIMEOUT:
                 reason = f"Colab call timed out after {timeout}s."
             elif exc.code == types.CONNECTION_CLOSED:
@@ -384,19 +542,11 @@ class Notebook:
                 error=True,
                 code=exc.code,
             )
-        except (
-            OSError,
-            RuntimeError,
-            ValueError,
-            anyio.EndOfStream,
-            anyio.ClosedResourceError,
-            anyio.BrokenResourceError,
-        ) as exc:
-            return reply(
-                f"Colab call interrupted ({type(exc).__name__}). "
-                "Check the notebook before retrying. The action may have completed.",
-                error=True,
-            )
+        return reply(
+            f"Colab call interrupted ({type(exc).__name__}). "
+            "Check the notebook before retrying. The action may have completed.",
+            error=True,
+        )
 
 
 class Bridge:
@@ -408,7 +558,8 @@ class Bridge:
         self.server = Server(
             "colab-mcp-plus",
             version=version("colab-mcp-plus"),
-            instructions="Open once, ask the user to confirm in Colab and check colab_status before editing. Use a fresh session name for a new notebook.",
+            instructions="Open once, ask the user to confirm in Colab and check colab_status before editing. Use a fresh session name for a new notebook. "
+            "If a run returns running or queued, follow it with cell_status. Never run that cell again to check it.",
             on_list_tools=self.list_tools,
             on_call_tool=self.call_tool,
             get_tool_input_schema=lambda name: (
