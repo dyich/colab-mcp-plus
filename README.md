@@ -98,6 +98,8 @@ startup_timeout_sec = 30
 tool_timeout_sec = 300
 ```
 
+If you used the desktop app, check the existing server section in the same file. [Codex defaults to 60 seconds per tool call](https://developers.openai.com/codex/mcp/). Set `tool_timeout_sec = 300` there to allow for the bridge's 240-second default. Keep your existing server name.
+
 ### Claude Code
 
 Run these commands in a terminal for a new user-level entry. If needed, replace the last argument of the first command with the quoted full path. For an existing entry, check its scope with `claude mcp get colab_plus` before changing it. In a new session, check `/mcp`. [Claude Code MCP guide](https://code.claude.com/docs/en/mcp)
@@ -193,6 +195,8 @@ The client can list all 11 tools before pairing. Check `colab_status` for the op
 | `get_cells`, `add_code_cell`, `add_text_cell`, `update_cell` | Read, insert or replace cells. Updating replaces the entire cell content. |
 | `run_code_cell`, `execute_cell` | Run by `cellId`. On compatible frontends, `execute_cell` also accepts a zero-based `cellIndex`. Supply one identifier. |
 | `move_cell`, `delete_cell` | Move or remove a cell by ID |
+
+Omit `cellIndex` or pass `-1` to append a code or Markdown cell. When Colab requires an index, the bridge reads `get_cells` first. If it cannot determine the position, no edit is sent. An explicit zero-based index skips the lookup. For `move_cell`, `-1` selects the last existing position.
 
 Choose GPUs and manage runtimes in Colab. The bridge does not allocate hardware, keep runtimes alive or provide direct file transfers. See [upstream issues and workarounds](ISSUES.md).
 
@@ -323,6 +327,8 @@ startup_timeout_sec = 30
 tool_timeout_sec = 300
 ```
 
+通过桌面应用添加服务后，也可以在上面的配置文件中找到已有服务，保留原服务名。[Codex 默认每次工具调用等待 60 秒](https://developers.openai.com/codex/mcp/)。建议在该服务下设置 `tool_timeout_sec = 300`，给桥接服务默认的 240 秒留出余量。
+
 #### 配置 Claude Code
 
 首次添加用户级配置时，在终端执行下列命令。若命令名无法启动，把第一行末尾的 `colab-mcp-plus` 换成带引号的完整路径。已有同名服务时，先用第二行查看原配置的作用范围。重新打开会话后输入 `/mcp` 检查。[官方说明](https://code.claude.com/docs/en/mcp)
@@ -397,6 +403,10 @@ open_colab_browser_connection(session="report", notebook_url="https://colab.rese
 同一会话名会复用正在等待或已连接的会话。默认名称为 `default`，每个服务进程最多同时保留 8 个会话。服务重启后会话列表会清空。工具参数 `wait_seconds` 可设为 0 到 120 秒，默认 0 秒。等待超时后仍可在浏览器中确认。
 
 会话名可含 1 至 48 个英文字母、数字、下划线或短横线。服务会先校验参数，再打开浏览器或操作单元格。已有的 Colab 链接可使用 `/drive/…` 或 `/github/…/blob/…ipynb` 路径。GitHub 路径可含编码空格、括号和加号。链接会保留数字形式的 `authuser` 及 Drive 链接中有效的 `resourcekey`，请勿公开分享该密钥。
+
+### 在末尾添加单元格
+
+添加代码或 Markdown 单元格时，省略 `cellIndex` 或传入 `-1` 就能追加到末尾。如果 Colab 要求明确的位置，服务会先通过 `get_cells` 读取单元格数量。无法确定位置时会停止写入，直接指定从 0 开始的位置可以跳过查询。`move_cell` 的 `-1` 表示移到最后一个已有位置。
 
 ### 运行耗时较长的单元格
 

@@ -16,6 +16,7 @@
 """Stable stdio tools backed by isolated, reconnectable Colab clients."""
 
 import asyncio
+import json
 import logging
 import re
 import webbrowser
@@ -36,6 +37,7 @@ from .websocket_server import (
 )
 
 MAX_SESSIONS = 8
+POSITION_TOOLS = {"add_code_cell", "add_text_cell", "move_cell"}
 TOOL_DISCOVERY_TIMEOUT = 60
 NEW_NOTEBOOK = COLAB + "/notebook#create=true"
 SCRATCHPAD = COLAB + SCRATCH_PATH
@@ -107,6 +109,24 @@ def reply(message, *, error=False, **data):
     )
 
 
+def cell_count(result):
+    """Read Colab's cell list without mistaking an error for an empty notebook."""
+    if result.is_error:
+        return None
+    data = result.structured_content
+    if data is None and len(result.content) == 1:
+        block = result.content[0]
+        if isinstance(block, types.TextContent):
+            try:
+                data = json.loads(block.text)
+            except ValueError:
+                return None
+    cells = data.get("cells") if isinstance(data, dict) else data
+    if isinstance(cells, list) and all(isinstance(cell, dict) for cell in cells):
+        return len(cells)
+    return None
+
+
 async def browser_tools(client):
     tools = {}
     params = None
@@ -123,6 +143,7 @@ class Notebook:
     def __init__(self, target, call_timeout=DEFAULT_CALL_TIMEOUT):
         self.target = target
         self.call_timeout = call_timeout
+        self.edit_lock = asyncio.Lock()
         self.socket = ColabWebSocketServer(on_connect=self.serve_browser)
         self.client = None
         self.tools = {}
@@ -306,15 +327,36 @@ class Notebook:
             return reply(f"Colab did not offer {name}. Check colab_status.", error=True)
         schema = self.tools[name].input_schema
         fields = schema.get("properties", {})
-        if name in ("add_code_cell", "add_text_cell"):
-            if "cellIndex" in fields:
-                arguments.setdefault("cellIndex", -1)
-            if "language" in fields and name == "add_code_cell":
-                arguments.setdefault("language", "python")
+        if name == "add_code_cell" and "language" in fields:
+            arguments.setdefault("language", "python")
+        if name in POSITION_TOOLS and arguments.get("cellIndex") == -1:
+            # -1 is a bridge convention. Let optional-index frontends append.
+            del arguments["cellIndex"]
         missing = set(schema.get("required", [])) - arguments.keys()
+        append = name in POSITION_TOOLS and "cellIndex" in missing
+        if append:
+            missing.remove("cellIndex")
         if missing:
             return reply("Colab requires: " + ", ".join(sorted(missing)), error=True)
         try:
+            if append:
+                count = None
+                if "get_cells" in self.tools:
+                    result = await client.call_tool(
+                        "get_cells", {}, read_timeout_seconds=timeout
+                    )
+                    count = cell_count(result)
+                if count is None or (name == "move_cell" and count == 0):
+                    return reply(
+                        "Cannot determine the last position. Supply a nonnegative "
+                        "cellIndex. No edit was sent.",
+                        error=True,
+                    )
+                if not self.connected or self.client is not client:
+                    return reply(
+                        "Colab connection changed. No edit was sent.", error=True
+                    )
+                arguments["cellIndex"] = count - 1 if name == "move_cell" else count
             # Preserve rich content, structured results and tool errors. Never replay a write.
             return await client.call_tool(name, arguments, read_timeout_seconds=timeout)
         except MCPError as exc:
@@ -456,6 +498,24 @@ class Bridge:
             return reply("Bridge closed. Colab may still be using runtime resources.")
         if params.name == OPEN:
             return await notebook.open(args.get("wait_seconds", 0))
+        if params.name in POSITION_TOOLS or params.name == "delete_cell":
+            # Keep the count and insertion together for concurrent edits to this tab.
+            # Bound the entire operation, including lock wait and any get_cells call.
+            client = notebook.client
+            try:
+                async with asyncio.timeout(self.call_timeout), notebook.edit_lock:
+                    if notebook.client is not client:
+                        return reply(
+                            "Colab connection changed. No edit was sent.", error=True
+                        )
+                    return await notebook.call(params.name, args)
+            except TimeoutError:
+                return reply(
+                    f"Colab edit timed out after {self.call_timeout}s. "
+                    "Check the notebook before retrying. The action may have completed.",
+                    error=True,
+                    code=types.REQUEST_TIMEOUT,
+                )
         return await notebook.call(params.name, args)
 
     async def __aenter__(self):

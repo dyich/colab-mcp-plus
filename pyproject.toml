@@ -1,7 +1,7 @@
 # Modified for Colab MCP Plus. Preserve the upstream authors and module name.
 [project]
 name = "colab-mcp-plus"
-version = "1.3.0"
+version = "1.3.1"
 description = "Community Colab browser bridge for Codex, Claude Code and Antigravity"
 readme = "README.md"
 license = "Apache-2.0"

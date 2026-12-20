@@ -24,7 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import websockets
 from mcp import MCPError
-from mcp_types import CallToolRequestParams
+from mcp_types import CallToolRequestParams, CallToolResult, TextContent
 
 from colab_mcp.session import Bridge, notebook_target
 from colab_mcp.tools import CLOSE, OPEN, STATUS
@@ -61,14 +61,19 @@ def tool(name, *keys):
         "name": name,
         "inputSchema": {
             "type": "object",
-            "properties": {key: {"type": "string"} for key in keys},
+            "properties": {
+                key: {"type": "integer", "minimum": 0}
+                if key == "cellIndex"
+                else {"type": "string"}
+                for key in keys
+            },
             "required": list(keys),
         },
     }
 
 
 @asynccontextmanager
-async def tab(notebook, *, delayed=False, legacy=False):
+async def tab(notebook, *, delayed=False, legacy=False, offered=None):
     socket = notebook.socket
     async with websockets.connect(
         f"ws://127.0.0.1:{socket.port}?access_token={socket.token}",
@@ -99,7 +104,8 @@ async def tab(notebook, *, delayed=False, legacy=False):
             ws,
             await read(ws, "tools/list"),
             {
-                "tools": [tool("add_code_cell", "code", "language"), execute],
+                "tools": offered
+                or [tool("add_code_cell", "code", "language"), execute],
             },
         )
         await asyncio.wait_for(notebook.settled.wait(), 5)
@@ -186,6 +192,130 @@ async def test_timeout_late_connection_cached_tools_and_reconnect(browser):
             assert request["params"]["arguments"] == {"cellIndex": 0}
             await respond(ws, request, {"content": []})
             assert not (await asyncio.wait_for(run, 5)).is_error
+
+
+async def test_concurrent_appends_use_fresh_positions(browser):
+    offered = [
+        tool("get_cells"),
+        tool("add_code_cell", "code", "language", "cellIndex"),
+        tool("add_text_cell", "content", "cellIndex"),
+    ]
+    async with Bridge() as bridge:
+        await call(bridge, OPEN)
+        async with tab(bridge.sessions["default"], offered=offered) as ws:
+            code = asyncio.create_task(call(bridge, "add_code_cell", code="42"))
+            first = await read(ws, "tools/call")
+            assert first["params"]["name"] == "get_cells"
+            text = asyncio.create_task(
+                call(bridge, "add_text_cell", content="second", cellIndex=-1)
+            )
+            await respond(
+                ws, first, {"content": [], "structuredContent": {"cells": []}}
+            )
+            insert = await read(ws, "tools/call")
+            assert insert["params"]["name"] == "add_code_cell"
+            assert insert["params"]["arguments"] == {
+                "code": "42",
+                "language": "python",
+                "cellIndex": 0,
+            }
+            await respond(
+                ws, insert, {"content": [], "structuredContent": {"newCellId": "a"}}
+            )
+            assert (await code).structured_content == {"newCellId": "a"}
+            second = await read(ws, "tools/call")
+            assert second["params"]["name"] == "get_cells"
+            cells = json.dumps({"cells": [{"id": "a"}]})
+            await respond(ws, second, {"content": [{"type": "text", "text": cells}]})
+            insert = await read(ws, "tools/call")
+            assert insert["params"]["name"] == "add_text_cell"
+            assert insert["params"]["arguments"] == {
+                "content": "second",
+                "cellIndex": 1,
+            }
+            await respond(ws, insert, {"content": []})
+            assert not (await text).is_error
+
+
+async def test_explicit_and_optional_positions_skip_lookup(browser):
+    optional = tool("add_text_cell", "content", "cellIndex")
+    optional["inputSchema"]["required"].remove("cellIndex")
+    offered = [optional, tool("add_code_cell", "code", "cellIndex")]
+    async with Bridge() as bridge:
+        await call(bridge, OPEN)
+        notebook = bridge.sessions["default"]
+        async with tab(notebook, offered=offered):
+            rpc = AsyncMock(return_value=CallToolResult(content=[]))
+            notebook.client.call_tool = rpc
+            result = await call(bridge, "add_code_cell", code="42")
+            assert result.is_error and "cellIndex" in result.content[0].text
+            rpc.assert_not_awaited()
+            await call(bridge, "add_code_cell", code="42", cellIndex=0)
+            await call(bridge, "add_text_cell", content="end", cellIndex=-1)
+            assert [c.args for c in rpc.await_args_list] == [
+                ("add_code_cell", {"code": "42", "cellIndex": 0}),
+                ("add_text_cell", {"content": "end"}),
+            ]
+
+
+async def test_failed_or_invalid_count_never_writes(browser):
+    offered = [tool("get_cells"), tool("add_code_cell", "code", "cellIndex")]
+    async with Bridge() as bridge:
+        await call(bridge, OPEN)
+        notebook = bridge.sessions["default"]
+        async with tab(notebook, offered=offered):
+            for response in (
+                CallToolResult(
+                    content=[], is_error=True, structured_content={"cells": []}
+                ),
+                CallToolResult(content=[], structured_content={"cells": "invalid"}),
+                CallToolResult(content=[], structured_content={"cells": [None]}),
+                CallToolResult(content=[TextContent(text="private notebook data")]),
+            ):
+                rpc = AsyncMock(return_value=response)
+                notebook.client.call_tool = rpc
+                result = await call(bridge, "add_code_cell", code="42")
+                assert result.is_error and "No edit" in result.content[0].text
+                assert "private" not in result.model_dump_json()
+                rpc.assert_awaited_once_with("get_cells", {}, read_timeout_seconds=240)
+
+
+async def test_timed_out_lookup_never_writes_and_releases_lock(browser):
+    offered = [tool("get_cells"), tool("add_text_cell", "content", "cellIndex")]
+    async with Bridge(call_timeout=1) as bridge:
+        await call(bridge, OPEN)
+        notebook = bridge.sessions["default"]
+        async with tab(notebook, offered=offered):
+
+            async def stalled(*args, **kwargs):
+                await asyncio.Event().wait()
+
+            rpc = AsyncMock(side_effect=stalled)
+            notebook.client.call_tool = rpc
+            result = await call(bridge, "add_text_cell", content="end")
+            assert result.is_error and "timed out" in result.content[0].text
+            rpc.assert_awaited_once_with("get_cells", {}, read_timeout_seconds=1)
+            assert not notebook.edit_lock.locked()
+
+
+async def test_move_to_end_uses_last_existing_index(browser):
+    offered = [tool("get_cells"), tool("move_cell", "cellId", "cellIndex")]
+    async with Bridge() as bridge:
+        await call(bridge, OPEN)
+        notebook = bridge.sessions["default"]
+        async with tab(notebook, offered=offered):
+            cells = {"cells": [{"id": "a"}, {"id": "b"}]}
+            rpc = AsyncMock(
+                side_effect=[
+                    CallToolResult(content=[], structured_content=cells),
+                    CallToolResult(content=[]),
+                ]
+            )
+            notebook.client.call_tool = rpc
+            assert not (
+                await call(bridge, "move_cell", cellId="a", cellIndex=-1)
+            ).is_error
+            assert rpc.await_args.args == ("move_cell", {"cellId": "a", "cellIndex": 1})
 
 
 async def test_request_cancellation_does_not_kill_pairing(browser):
@@ -430,6 +560,7 @@ async def test_handshake_and_tool_discovery_appear_as_distinct_phases(browser):
         ("execute_cell", {"cellIndex": 0, "cellId": "abc"}, "exactly one"),
         ("execute_cell", {}, "exactly one"),
         ("add_code_cell", {}, "code"),
+        ("add_text_cell", {"content": "x", "cellIndex": -2}, "cellIndex"),
         ("add_code_cell", {"code": "secret-value", "run": True}, "Unexpected"),
     ],
 )
