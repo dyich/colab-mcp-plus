@@ -18,7 +18,7 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -102,7 +102,8 @@ async def tab(notebook, *, delayed=False, legacy=False):
                 "tools": [tool("add_code_cell", "code", "language"), execute],
             },
         )
-        await asyncio.wait_for(notebook.ready.wait(), 5)
+        await asyncio.wait_for(notebook.settled.wait(), 5)
+        assert notebook.connected
         yield ws
     async with asyncio.timeout(5):
         async with socket.connection_lock:
@@ -131,7 +132,7 @@ async def test_initial_registry_and_disconnected_errors(browser):
 async def test_timeout_late_connection_cached_tools_and_reconnect(browser):
     async with Bridge() as bridge:
         before = await bridge.list_tools(None, None)
-        response = await call(bridge, OPEN, wait_seconds=0.01)
+        response = await call(bridge, OPEN, wait_seconds=1)
         assert not response.structured_content["result"]
         notebook = bridge.sessions["default"]
         opened = urlsplit(browser.call_args.args[0])
@@ -250,6 +251,11 @@ async def test_failure_to_launch_is_actionable_and_private(browser):
         COLAB + "/redirect?url=x",
         COLAB + "/drive/x%2fy",
         COLAB + "/github/u/r/blob/../x.ipynb",
+        COLAB + "/github/u/r/blob/%2E%2E/x.ipynb",
+        COLAB + "/github/u/r/blob/main/a%2fb.ipynb",
+        COLAB + "/github/u/r/blob/main/a%5cb.ipynb",
+        COLAB + "/github/u/r/blob/main/%252E%252E/x.ipynb",
+        COLAB + "/github/u/r/blob/main/a%23b.ipynb",
     ],
 )
 async def test_bad_url_never_opens(browser, url):
@@ -267,6 +273,14 @@ async def test_existing_url_is_rebuilt():
     )
     github = "https://colab.google.com/github/a/b/blob/main/dir/demo.ipynb"
     assert notebook_target(github) == github
+    fancy = github.replace("demo", "Week%201+(a)")
+    assert (
+        notebook_target(fancy.replace("colab.google.com", "COLAB.GOOGLE.COM")) == fancy
+    )
+    assert notebook_target(
+        url + "?resourcekey=0-abc_2&authuser=3&other=value#secret"
+    ) == (url + "?authuser=3&resourcekey=0-abc_2")
+    assert notebook_target(url + "?resourcekey=bad%26param") == url
 
 
 async def test_new_default_and_idempotent_open(browser):
@@ -394,3 +408,192 @@ async def test_handshake_and_tool_discovery_appear_as_distinct_phases(browser):
             assert status.structured_content["phase"] == "loading_tools"
             assert not status.structured_content["connected"]
             assert socket.token not in status.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "name,args,field",
+    [
+        (OPEN, {"mode": "existing"}, "mode"),
+        (OPEN, {"session": []}, "session"),
+        (OPEN, {"session": {}}, "session"),
+        (OPEN, {"session": 123}, "session"),
+        (OPEN, {"session": "a\n"}, "session"),
+        (OPEN, {"wait_seconds": "30"}, "wait_seconds"),
+        (OPEN, {"wait_seconds": 0.01}, "wait_seconds"),
+        (OPEN, {"wait_seconds": 121}, "120"),
+        (OPEN, {"notebook_url": 5}, "notebook_url"),
+        (OPEN, {"notebook_url": ""}, "notebook_url"),
+        (OPEN, {"run": True}, "Unexpected"),
+        (CLOSE, {"session": " "}, "session"),
+        (STATUS, {"session": "x" * 49}, "session"),
+        ("run_code_cell", {"cellId": "x", "timeout": 0}, "timeout"),
+        ("execute_cell", {"cellIndex": 0, "cellId": "abc"}, "exactly one"),
+        ("execute_cell", {}, "exactly one"),
+        ("add_code_cell", {}, "code"),
+        ("add_code_cell", {"code": "secret-value", "run": True}, "Unexpected"),
+    ],
+)
+async def test_reject_invalid_arguments_before_side_effects(browser, name, args, field):
+    async with Bridge() as bridge:
+        response = await call(bridge, name, **args)
+        assert response.is_error and field in response.content[0].text
+        assert "secret-value" not in response.model_dump_json()
+        assert not bridge.sessions
+        browser.assert_not_called()
+
+
+async def test_explicit_reopen_of_saved_link_only_once(browser):
+    async with Bridge() as bridge:
+        url = COLAB + "/drive/recover"
+        await call(bridge, OPEN, notebook_url=url)
+        original = bridge.sessions["default"]
+        async with tab(original):
+            assert original.connected
+        status = await call(bridge, STATUS)
+        assert "reopen" in status.content[0].text
+        assert "Connect prompt" not in status.content[0].text
+        browser.assert_called_once()
+        await asyncio.gather(call(bridge, OPEN), call(bridge, OPEN, notebook_url=url))
+        reopened = bridge.sessions["default"]
+        assert original.closed and reopened.socket.token != original.socket.token
+        assert reopened.target == url and browser.call_count == 2
+
+
+async def test_empty_tool_list_releases_listener_and_waiter(browser, monkeypatch):
+    monkeypatch.setattr("colab_mcp.session.TOOL_DISCOVERY_TIMEOUT", 0.3)
+    async with Bridge() as bridge:
+        waiting = asyncio.create_task(call(bridge, OPEN, wait_seconds=60))
+        async with asyncio.timeout(5):
+            while not browser.called:
+                await asyncio.sleep(0.01)
+        notebook = bridge.sessions["default"]
+        socket = notebook.socket
+        async with websockets.connect(
+            f"ws://127.0.0.1:{socket.port}?access_token={socket.token}",
+            origin=COLAB,
+            subprotocols=["mcp"],
+            proxy=None,
+        ) as ws:
+            await respond(
+                ws,
+                await read(ws, "initialize"),
+                {
+                    "protocolVersion": "2025-11-25",
+                    "serverInfo": {"name": "test", "version": "1"},
+                    "capabilities": {"tools": {}},
+                },
+            )
+            await read(ws, "notifications/initialized")
+            await respond(ws, await read(ws, "tools/list"), {"tools": []})
+            await asyncio.wait_for(ws.wait_closed(), 5)
+        result = await asyncio.wait_for(waiting, 3)
+        assert (
+            result.is_error and result.structured_content["phase"] == "handshake_failed"
+        )
+        assert "Connect prompt" not in result.content[0].text
+        assert not socket.connection_lock.locked()
+        async with tab(notebook):
+            assert notebook.connected
+        browser.assert_called_once()
+
+
+async def test_remote_error_is_actionable_without_credentials(browser):
+    async with Bridge() as bridge:
+        await call(bridge, OPEN)
+        notebook = bridge.sessions["default"]
+        async with tab(notebook) as ws:
+            task = asyncio.create_task(
+                call(bridge, "execute_cell", cellId="abc", timeout=900)
+            )
+            request = await read(ws, "tools/call")
+            assert request["params"]["arguments"] == {"cellId": "abc"}
+            await ws.send(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "error": {
+                            "code": -32602,
+                            "message": "Missing cell\n" + notebook.socket.token,
+                            "data": {"detail": "private"},
+                        },
+                    }
+                )
+            )
+            result = await asyncio.wait_for(task, 5)
+            assert result.is_error and result.structured_content["code"] == -32602
+            assert "Missing cell" in result.content[0].text
+            assert "may have completed" not in result.content[0].text
+            assert "private" not in result.model_dump_json()
+            assert notebook.socket.token not in result.model_dump_json()
+
+
+async def test_timeout_and_disconnect_do_not_retry(browser):
+    from mcp_types import CONNECTION_CLOSED, REQUEST_TIMEOUT
+
+    async with Bridge(call_timeout=710) as bridge:
+        await call(bridge, OPEN)
+        notebook = bridge.sessions["default"]
+        async with tab(notebook):
+            rpc = AsyncMock(
+                side_effect=[
+                    MCPError(code=REQUEST_TIMEOUT, message="timed out"),
+                    MCPError(code=CONNECTION_CLOSED, message="closed"),
+                ]
+            )
+            notebook.client.call_tool = rpc
+            timed = await call(bridge, "run_code_cell", cellId="abc", timeout=1200)
+            rpc.assert_awaited_once_with(
+                "run_code_cell", {"cellId": "abc"}, read_timeout_seconds=1200
+            )
+            closed = await call(bridge, "execute_cell", cellId="abc")
+            rpc.assert_awaited_with(
+                "run_code_cell", {"cellId": "abc"}, read_timeout_seconds=710
+            )
+            assert rpc.await_count == 2
+            assert "1200s" in timed.content[0].text
+            assert "connection closed" in closed.content[0].text
+            assert all(
+                r.is_error and "may have completed" in r.content[0].text
+                for r in (timed, closed)
+            )
+
+
+@pytest.mark.parametrize("replace", [False, True])
+async def test_slow_close_does_not_block_other_sessions(browser, replace):
+    started, release = asyncio.Event(), asyncio.Event()
+    async with Bridge() as bridge:
+        await call(bridge, OPEN)
+        old = bridge.sessions["default"]
+        close = old.close
+
+        async def delayed():
+            started.set()
+            await release.wait()
+            await close()
+
+        old.close = delayed
+        change = (
+            call(bridge, OPEN, notebook_url=COLAB + "/drive/r")
+            if replace
+            else call(bridge, CLOSE)
+        )
+        task = asyncio.create_task(change)
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            other = await asyncio.wait_for(call(bridge, STATUS, session="second"), 2)
+            assert other.structured_content["phase"] == "idle"
+        finally:
+            release.set()
+            await task
+        assert old.closed
+
+
+async def test_shutdown_attempts_every_close():
+    async with Bridge() as bridge:
+        broken = AsyncMock(side_effect=OSError("failed"))
+        good = AsyncMock()
+        bridge.sessions.update(a=Mock(close=broken), b=Mock(close=good))
+    good.assert_awaited_once()
+    broken.assert_awaited_once()
+    assert not bridge.sessions

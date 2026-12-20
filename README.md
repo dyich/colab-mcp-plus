@@ -36,7 +36,7 @@ uv looks for Python 3.13 and can download it if needed. You can install directly
 
 ### Option B · Use your own Python
 
-The [package](pyproject.toml) requires Python 3.11 or later. CI uses 3.13. [`--python` accepts an executable path](https://docs.astral.sh/uv/concepts/python-versions/). The commands below disable automatic Python downloads. The first install still needs internet access for the package and its dependencies.
+The [package](pyproject.toml) requires Python 3.11 or later. CI covers 3.11 and 3.13. [`--python` accepts an executable path](https://docs.astral.sh/uv/concepts/python-versions/). The commands below disable automatic Python downloads. The first install still needs internet access for the package and its dependencies.
 
 **Windows · PowerShell.** Replace the example path with your own. For Anaconda, activate your preferred environment and run `python -c "import sys; print(sys.executable)"` to find it.
 
@@ -53,6 +53,8 @@ uv tool install --python "$(python3 -c 'import sys; print(sys.executable)')" --n
 ### Find the executable
 
 Run the block for your OS. It prints the executable path and the help text. Save that path for the client setup. `uv tool list` shows the installed version.
+
+Use `colab-mcp-plus --version` to check the version and Python executable. The compatibility alias `colab-mcp` may conflict with an upstream installation. Point your client at the full `colab-mcp-plus` path if both are installed.
 
 **Windows · PowerShell**
 
@@ -170,9 +172,16 @@ If no file was created, first make one at [colab.new](https://colab.new/) in the
 | Check a session | `colab_status(session="report")` |
 | Release the local connection | `disconnect_colab(session="report")` |
 
-- Use `mode` or `notebook_url` separately. `new` is the default for a fresh session. Existing files accept Colab HTTPS links with `/drive/…` or a simple `/github/owner/repo/blob/main/file.ipynb` path. A numeric `authuser` is preserved.
+- Use `mode` or `notebook_url` separately. `new` is the default for a fresh session. Colab HTTPS links can point to `/drive/…` or `/github/owner/repo/blob/main/file.ipynb`. GitHub paths support encoded spaces, parentheses and plus signs. The bridge keeps a numeric `authuser` and, for Drive links, a valid `resourcekey`. Treat this key as private.
 - Use the same `session` on every call for a notebook. The default is `default`. Repeating an open request reuses a pending or connected session. For another file, choose a new name. Each server process supports up to eight sessions. Restarting it clears the session list. Use the saved URL to resume.
 - `wait_seconds` defaults to `0`. The server gives the browser launcher up to 0.2 seconds before reporting progress. You can request up to 120 seconds of pairing wait. A timeout leaves the listener open.
+- Session names accept 1–48 ASCII letters, digits, underscores or hyphens. The server rejects invalid arguments before opening a browser or sending a cell operation.
+
+### Long-running cells
+
+The bridge waits 240 seconds by default for a browser tool result. Pass `--call-timeout 900` to the server for a different default, or pass `timeout=900` to `run_code_cell` or `execute_cell` for one call. Both settings take 1–86,400 whole seconds. Set the client's timeout higher, for example `tool_timeout_sec = 960` in Codex for a 900-second call. This is separate from the initial pairing wait.
+
+If a call times out or disconnects, check the notebook before retrying. The bridge never replays an operation. Large outputs can exceed the 16 MiB incoming WebSocket message limit. Reduce the displayed output or save it to a file in the runtime.
 
 ### Tool compatibility
 
@@ -195,9 +204,9 @@ Choose GPUs and manage runtimes in Colab. The bridge does not allocate hardware,
 | `idle` | The server is responding. Open a notebook or check the session name. |
 | `opening` or `launch_failed` | Check the default browser. Run the client, server and browser on the same machine and network environment. WSL, containers and SSH can separate them. |
 | `waiting_for_browser` | Approve the prompt in Colab. If it disappeared, [pair the saved file](#open-a-saved-notebook-or-recover-a-missing-prompt). |
-| `handshaking` or `loading_tools` | Allow the tab to finish loading and check status again. |
+| `handshaking` or `loading_tools` | Allow the tab to finish loading. An empty tool list is retried for up to 60 seconds before the connection is released. |
 | `ready` but code will not run | Check the browser's available tools, cell ID and compute runtime connection. |
-| `handshake_failed` or `disconnected` | Reconnect in the tab, or disconnect the session and open the saved link again. |
+| `handshake_failed` or `disconnected` | Try reconnecting in the tab. If you opened a saved link and closed the tab, explicitly open the same session to relaunch it. For a new notebook, use its saved Drive link. |
 | An edit or run timed out | Inspect the notebook before retrying. The action may already have completed. |
 
 ### Update the installed command
@@ -250,7 +259,7 @@ uv 会查找 Python 3.13，找不到时可以自动下载。无需预先安装 A
 
 #### 方式二　指定自己的 Python
 
-[本项目](pyproject.toml) 要求 Python 3.11 及以上，自动化测试使用 3.13。`--python` 可以指定解释器路径，`--no-python-downloads` 禁止 uv 额外下载 Python。uv 使用选定的解释器创建[独立环境](https://docs.astral.sh/uv/concepts/tools/)，依赖装在该环境里。请保留原解释器。
+[本项目](pyproject.toml) 要求 Python 3.11 及以上，自动化测试覆盖 3.11 和 3.13。`--python` 可以指定解释器路径，`--no-python-downloads` 禁止 uv 额外下载 Python。uv 使用选定的解释器创建[独立环境](https://docs.astral.sh/uv/concepts/tools/)，依赖装在该环境里。请保留原解释器。
 
 **Windows PowerShell**　如果使用 Anaconda，先激活想用的环境，再执行 `python -c "import sys; print(sys.executable)"`。用输出的路径替换示例中的 `D:\Anaconda\python.exe`。
 
@@ -269,6 +278,8 @@ uv tool install --python "$(python3 -c 'import sys; print(sys.executable)')" --n
 #### 查找启动程序
 
 按系统执行下面一组命令。第一项输出是启动程序的完整路径，接下来应显示帮助信息。记下这个路径，配置客户端时会用到。运行 `uv tool list` 可查看已安装的版本。
+
+运行 `colab-mcp-plus --version` 可同时核对版本和 Python 路径。为兼容旧配置保留了 `colab-mcp` 别名。如果也安装过上游同名命令，请给客户端填写 `colab-mcp-plus` 的完整路径。
 
 **Windows PowerShell**
 
@@ -385,6 +396,14 @@ open_colab_browser_connection(session="report", notebook_url="https://colab.rese
 
 同一会话名会复用正在等待或已连接的会话。默认名称为 `default`，每个服务进程最多同时保留 8 个会话。服务重启后会话列表会清空。工具参数 `wait_seconds` 可设为 0 到 120 秒，默认 0 秒。等待超时后仍可在浏览器中确认。
 
+会话名可含 1 至 48 个英文字母、数字、下划线或短横线。服务会先校验参数，再打开浏览器或操作单元格。已有的 Colab 链接可使用 `/drive/…` 或 `/github/…/blob/…ipynb` 路径。GitHub 路径可含编码空格、括号和加号。链接会保留数字形式的 `authuser` 及 Drive 链接中有效的 `resourcekey`，请勿公开分享该密钥。
+
+### 运行耗时较长的单元格
+
+服务默认等待浏览器工具返回结果 240 秒。启动参数 `--call-timeout 900` 可修改默认值，也可以只给某一次 `run_code_cell` 或 `execute_cell` 传入 `timeout=900`。两种设置都接受 1 至 86,400 的整数秒。客户端的调用超时要留出余量，例如等待 900 秒时，可在 Codex 中设置 `tool_timeout_sec = 960`。配对等待时间 `wait_seconds` 单独计算。
+
+超时或断开后先检查笔记本，服务不会自动重跑。单条 WebSocket 入站消息上限为 16 MiB，过大的输出可能断开连接。可以减少显示内容，或把结果保存到运行时的文件里。
+
 ### 常见问题
 
 | 现象或状态 | 建议操作 |
@@ -393,9 +412,9 @@ open_colab_browser_connection(session="report", notebook_url="https://colab.rese
 | `idle` | 服务已经响应。检查会话名，或让助手打开笔记本。 |
 | `opening` 或 `launch_failed` | 检查默认浏览器。尽量让客户端、MCP 和浏览器在同一台电脑的同一网络环境中运行。WSL、容器或 SSH 可能将它们隔开。 |
 | `waiting_for_browser` | 在 Colab 确认配对。提示消失时，[用已保存的链接重新连接](#继续编辑已有笔记本)。 |
-| `handshaking` 或 `loading_tools` | 等待标签页加载，再查一次状态。 |
+| `handshaking` 或 `loading_tools` | 等待标签页加载，再查一次状态。工具列表持续为空时，最多等待 60 秒就会释放当前连接。 |
 | `ready` 但运行失败 | 检查计算运行时、单元格 ID 和 `colab_status` 返回的可用工具。 |
-| `handshake_failed` 或 `disconnected` | 尝试在原标签页重连，也可以断开当前会话后用已保存的链接重新打开。 |
+| `handshake_failed` 或 `disconnected` | 尝试在原标签页重连。若之前通过已保存的链接打开，标签页关闭后可用原会话名再次调用打开工具。新建的笔记本请用保存后的 Drive 链接恢复。 |
 | 编辑或执行中途超时 | 先检查笔记本，操作可能已经完成，直接重试可能导致重复执行。 |
 
 客户端在配对前即可列出 [11 个工具](#tool-compatibility)，配对后可用的操作取决于 Colab 页面。GPU 选择、计算资源释放和文件传输请在 Colab 中处理。[已知问题与解决办法](ISSUES.md)
@@ -424,9 +443,10 @@ From a local checkout, run the same test suite used for compatibility checks.
 
 ```sh
 uv sync --locked
-uv run pytest -q
+uv run --locked ruff check src tests
+uv run --locked pytest -q
 ```
 
-[GitHub Actions](https://github.com/dyich/colab-mcp-plus/actions/workflows/compatibility.yml) tests the installed package on Windows and Ubuntu with Python 3.13. [Protocol tests](tests/stdio_test.py) launch the real command. [Session tests](tests/session_test.py) and [WebSocket tests](tests/websocket_server_test.py) simulate browser interactions. These checks do not launch vendor apps, log in to Google or verify Drive persistence. Use [Try it](#try-it) for a live check.
+[GitHub Actions](https://github.com/dyich/colab-mcp-plus/actions/workflows/compatibility.yml) tests the installed package on Windows and Ubuntu with Python 3.11 and 3.13. [Protocol tests](tests/stdio_test.py) launch the real command. [Session tests](tests/session_test.py) and [WebSocket tests](tests/websocket_server_test.py) simulate browser interactions. These checks do not launch vendor apps, log in to Google or verify Drive persistence. Use [Try it](#try-it) for a live check.
 
 [Contributing](CONTRIBUTING.md) · [Upstream issue review](ISSUES.md) · [Apache License 2.0](LICENSE)

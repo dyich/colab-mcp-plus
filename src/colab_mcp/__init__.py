@@ -18,6 +18,8 @@
 import argparse
 import asyncio
 import logging
+import sys
+from importlib.metadata import version
 from pathlib import Path
 
 from anyio.abc import ObjectReceiveStream
@@ -28,8 +30,10 @@ from mcp_types import (
     PROTOCOL_VERSION_META_KEY,
     JSONRPCRequest,
 )
+from mcp_types.version import LATEST_MODERN_VERSION
 
 from .session import Bridge
+from .tools import DEFAULT_CALL_TIMEOUT, MAX_CALL_TIMEOUT
 
 
 class StdioRequests(ObjectReceiveStream):
@@ -61,7 +65,7 @@ class StdioRequests(ObjectReceiveStream):
             )
         if self.modern and request.method != "initialize":
             defaults = {
-                PROTOCOL_VERSION_META_KEY: "2026-07-28",
+                PROTOCOL_VERSION_META_KEY: LATEST_MODERN_VERSION,
                 CLIENT_CAPABILITIES_META_KEY: {},
             }
             request.params = {**params, "_meta": {**defaults, **meta}}
@@ -74,19 +78,38 @@ class StdioRequests(ObjectReceiveStream):
 async def main_async():
     parser = argparse.ArgumentParser(description="Colab MCP Plus (stdio)")
     parser.add_argument(
+        "--version",
+        action="version",
+        version=f"colab-mcp-plus {version('colab-mcp-plus')} (Python {sys.version.split()[0]} at {sys.executable})",
+    )
+    parser.add_argument(
+        "--call-timeout",
+        type=int,
+        default=DEFAULT_CALL_TIMEOUT,
+        help="Seconds to wait for browser tool calls (default: %(default)s)",
+    )
+    parser.add_argument(
         "-l", "--log", type=Path, help="Optional diagnostic log directory"
     )
     parser.add_argument(
         "-p", "--enable-proxy", action="store_true", help=argparse.SUPPRESS
     )
     args = parser.parse_args()
+    if not 1 <= args.call_timeout <= MAX_CALL_TIMEOUT:
+        parser.error(f"--call-timeout must be between 1 and {MAX_CALL_TIMEOUT} seconds")
     if args.log:
+        args.log = args.log.expanduser()
         args.log.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         level=logging.WARNING,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        encoding="utf-8",
         filename=args.log / "colab-mcp-plus.log" if args.log else None,
     )
-    async with Bridge() as bridge, stdio_server() as (reader, writer):
+    async with (
+        Bridge(call_timeout=args.call_timeout) as bridge,
+        stdio_server() as (reader, writer),
+    ):
         server = bridge.server
         await server.run(
             StdioRequests(reader), writer, server.create_initialization_options()

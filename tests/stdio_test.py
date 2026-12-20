@@ -4,6 +4,7 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from importlib.metadata import version
 
 import pytest
 
@@ -107,4 +108,30 @@ async def test_modern_discover_without_initialization():
 async def test_versionless_list_without_initialization():
     async with server_process() as request:
         result = await request("tools/list")
-        assert "add_code_cell" in {tool["name"] for tool in result["tools"]}
+        tools = {tool["name"]: tool for tool in result["tools"]}
+        assert "add_code_cell" in tools
+        assert tools["colab_status"]["annotations"]["readOnlyHint"]
+        assert tools["delete_cell"]["annotations"]["destructiveHint"]
+        assert "timeout" in tools["run_code_cell"]["inputSchema"]["properties"]
+        result = await request(
+            "tools/call",
+            {"name": "colab_status", "arguments": {"session": []}},
+            request_id=2,
+        )
+        assert result["isError"] and "session" in result["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_version_and_invalid_timeout():
+    for args, expected, code in (
+        (["--version"], version("colab-mcp-plus"), 0),
+        (["--call-timeout", "0"], "--call-timeout", 2),
+    ):
+        process = await asyncio.create_subprocess_exec(
+            "colab-mcp-plus",
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        output, _ = await asyncio.wait_for(process.communicate(), 20)
+        assert process.returncode == code and expected.encode() in output

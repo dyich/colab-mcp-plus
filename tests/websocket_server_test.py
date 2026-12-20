@@ -152,7 +152,7 @@ async def test_outgoing_message_handling():
 
 
 @pytest.mark.asyncio
-async def test_malformed_incoming_message():
+async def test_malformed_incoming_message(caplog):
     async with ColabWebSocketServer() as server:
         client = await websockets.connect(
             f"ws://127.0.0.1:{server.port}",
@@ -167,6 +167,8 @@ async def test_malformed_incoming_message():
 
         received_item = await asyncio.wait_for(server.read_stream.receive(), timeout=1)
         assert isinstance(received_item, Exception)
+        assert "Malformed Colab" in caplog.text
+        assert "this is not json" not in caplog.text and server.token not in caplog.text
 
         await client.close()
 
@@ -175,7 +177,11 @@ async def test_malformed_incoming_message():
 async def test_bad_token():
     with pytest.raises(
         websockets.exceptions.InvalidStatus,
-        check=lambda e: e.response.status_code == 403,
+        check=lambda e: (
+            e.response.status_code == 403
+            and e.response.headers["Content-Type"].startswith("text/plain")
+            and int(e.response.headers["Content-Length"]) == len(e.response.body)
+        ),
     ):
         async with ColabWebSocketServer() as server:
             await websockets.connect(

@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Client-facing tools. Keep these schemas independent of browser timing."""
 
-from mcp_types import Tool
+from jsonschema import Draft202012Validator
+from mcp_types import Tool, ToolAnnotations
 
 OPEN = "open_colab_browser_connection"
 STATUS = "colab_status"
 CLOSE = "disconnect_colab"
 SESSION = {
     "type": "string",
-    "pattern": "^[A-Za-z0-9_-]{1,48}$",
+    "pattern": r"^[A-Za-z0-9_-]{1,48}(?![\s\S])",
     "description": "Notebook connection name. Defaults to default.",
 }
 INDEX = {"type": "integer", "minimum": -1, "description": "Position, or -1 to append."}
@@ -18,12 +19,26 @@ CELL_ID = {
     "description": "Colab cell ID, not an index.",
 }
 TEXT = {"type": "string"}
+DEFAULT_CALL_TIMEOUT = 240
+MAX_CALL_TIMEOUT = 86400
+TIMEOUT = {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": MAX_CALL_TIMEOUT,
+    "description": "Seconds to wait for the cell result. A timeout does not guarantee execution stopped.",
+}
 
 
 def tool(name, description, properties=None, required=()):
+    read_only = name in (STATUS, "get_cells")
     return Tool(
         name=name,
         description=description,
+        annotations=ToolAnnotations(
+            read_only_hint=read_only,
+            destructive_hint=not read_only
+            and name not in (OPEN, "add_code_cell", "add_text_cell"),
+        ),
         input_schema={
             "type": "object",
             "properties": {"session": SESSION, **(properties or {})},
@@ -49,6 +64,7 @@ TOOLS = {
                 },
                 "notebook_url": {
                     "type": "string",
+                    "minLength": 1,
                     "description": "Existing HTTPS Colab /drive/ or /github/ URL without a pairing fragment. Omit mode.",
                 },
                 "wait_seconds": {
@@ -86,13 +102,17 @@ TOOLS = {
         tool(
             "run_code_cell",
             "Execute an existing code cell by its Colab cell ID.",
-            {"cellId": CELL_ID},
+            {"cellId": CELL_ID, "timeout": TIMEOUT},
             ["cellId"],
         ),
         tool(
             "execute_cell",
             "Execute a cell by ID or, on legacy frontends, by zero-based index. Supply exactly one.",
-            {"cellId": CELL_ID, "cellIndex": {"type": "integer", "minimum": 0}},
+            {
+                "cellId": CELL_ID,
+                "cellIndex": {"type": "integer", "minimum": 0},
+                "timeout": TIMEOUT,
+            },
         ),
         tool(
             "delete_cell",
@@ -108,3 +128,25 @@ TOOLS = {
         ),
     )
 }
+
+VALIDATORS = {name: Draft202012Validator(t.input_schema) for name, t in TOOLS.items()}
+
+
+def argument_error(name, args):
+    """Explain the schema rule without reflecting code or URLs in errors."""
+    problem = next(VALIDATORS[name].iter_errors(args), None)
+    if problem:
+        key = next(iter(problem.path), "arguments")
+        rule = problem.validator
+        if rule == "required":
+            return problem.message
+        if rule == "additionalProperties":
+            return "Unexpected argument. Allowed: " + ", ".join(
+                problem.schema["properties"]
+            )
+        if rule == "pattern":
+            return "Invalid session. Use 1–48 letters (A–Z, a–z), digits, _ or -."
+        return f"Invalid {key}. Expected {rule} {problem.validator_value}."
+    if name == "execute_cell" and ("cellId" in args) == ("cellIndex" in args):
+        return "Supply exactly one cellId or cellIndex."
+    return None

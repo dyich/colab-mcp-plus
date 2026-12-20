@@ -26,9 +26,8 @@ import websockets
 from mcp.shared.message import SessionMessage
 from mcp_types import jsonrpc_message_adapter
 from pydantic import ValidationError
-from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
-from websockets.http11 import Request, Response
+from websockets.http11 import Request
 
 # websockets.serve loads the asyncio server lazily, on the first pairing.
 if TYPE_CHECKING:
@@ -60,17 +59,17 @@ class ColabWebSocketServer:
         headers = request.headers.get_all("Authorization")
         if tokens is not None:
             if len(tokens) != 1 or headers:
-                return Response(400, "Ambiguous authorization", Headers())
+                return websocket.respond(400, "Ambiguous authorization")
             token = tokens[0]
         elif not headers:
-            return Response(401, "Missing authorization", Headers())
+            return websocket.respond(401, "Missing authorization")
         else:
             parts = headers[0].split()
             if len(headers) != 1 or len(parts) != 2 or parts[0].lower() != "bearer":
-                return Response(400, "Invalid authorization", Headers())
+                return websocket.respond(400, "Invalid authorization")
             token = parts[1]
         if not token.isascii() or not secrets.compare_digest(token, self.token):
-            return Response(403, "Bad authorization token", Headers())
+            return websocket.respond(403, "Bad authorization token")
         return None
 
     async def _read(self, ws, sender):
@@ -79,6 +78,10 @@ class ColabWebSocketServer:
                 try:
                     message = jsonrpc_message_adapter.validate_json(data)
                 except ValidationError:
+                    logger.warning(
+                        "Malformed Colab JSON-RPC message (%d bytes or characters)",
+                        len(data),
+                    )
                     await sender.send(ValueError("Malformed Colab message"))
                 else:
                     await sender.send(SessionMessage(message))

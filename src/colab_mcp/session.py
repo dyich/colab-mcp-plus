@@ -16,16 +16,18 @@
 """Stable stdio tools backed by isolated, reconnectable Colab clients."""
 
 import asyncio
+import logging
 import re
 import webbrowser
-from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+from importlib.metadata import version
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit, urlunsplit
 
 import anyio
 import mcp_types as types
 from mcp import ClientSession, MCPError
 from mcp.server.lowlevel.server import Server
 
-from .tools import CLOSE, OPEN, STATUS, TOOLS
+from .tools import CLOSE, DEFAULT_CALL_TIMEOUT, OPEN, STATUS, TOOLS, argument_error
 from .websocket_server import (
     COLAB,
     COLAB_ALT_DOMAIN,
@@ -34,33 +36,58 @@ from .websocket_server import (
 )
 
 MAX_SESSIONS = 8
+TOOL_DISCOVERY_TIMEOUT = 60
 NEW_NOTEBOOK = COLAB + "/notebook#create=true"
 SCRATCHPAD = COLAB + SCRATCH_PATH
+logger = logging.getLogger(__name__)
+
+
+def github_path(path):
+    """Decode each segment once, then rebuild it without encoded separators."""
+    parts = path.split("/")
+    if (
+        len(parts) < 7
+        or parts[1] != "github"
+        or parts[4] != "blob"
+        or not path.endswith(".ipynb")
+    ):
+        return None
+    for i in range(2, len(parts)):
+        part = unquote(parts[i], errors="strict")
+        allowed = r"[\w.-]+" if i < 5 else r"[\w.()+ -]+"
+        if part in (".", "..") or not re.fullmatch(allowed, part):
+            return None
+        parts[i] = quote(part, safe="()+")
+    return "/".join(parts)
 
 
 def notebook_target(url=None, mode=None):
     """Rebuild a trusted destination before appending any secret."""
-    if url and mode:
+    if url is not None and mode is not None:
         raise ValueError("Use either notebook_url or mode, not both.")
-    if not url:
+    if url is None:
+        if mode not in (None, "new", "scratchpad"):
+            raise ValueError("Expected mode new or scratchpad.")
         return SCRATCHPAD if mode == "scratchpad" else NEW_NOTEBOOK
     parsed = urlsplit(url)
-    origin = f"{parsed.scheme}://{parsed.netloc}"
-    if origin not in (COLAB, COLAB_ALT_DOMAIN) or not parsed.netloc:
+    origin = f"{parsed.scheme}://{parsed.netloc.lower()}"
+    if origin not in (COLAB, COLAB_ALT_DOMAIN):
         raise ValueError("Use an HTTPS Google Colab notebook URL.")
-    path = parsed.path
-    if not (
-        re.fullmatch(r"/drive/[A-Za-z0-9_-]+", path)
-        or re.fullmatch(
-            r"/github/[\w.-]+/[\w.-]+/blob/(?:[\w.-]+/)+[\w.-]+\.ipynb", path
-        )
-    ) or any(part in (".", "..") for part in path.split("/")):
+    drive = re.fullmatch(r"/drive/[A-Za-z0-9_-]+", parsed.path)
+    path = parsed.path if drive else github_path(parsed.path)
+    if not path:
         raise ValueError(
             "Expected a Colab /drive/<id> or /github/.../blob/...ipynb URL."
         )
-    account = parse_qs(parsed.query).get("authuser", [""])[0]
-    query = "?authuser=" + account if re.fullmatch("[0-9]+", account) else ""
-    return origin + path + query
+    query = parse_qs(parsed.query)
+    safe = {}
+    account = query.get("authuser", [""])[0]
+    if re.fullmatch("[0-9]+", account):
+        safe["authuser"] = account
+    key = query.get("resourcekey", [""])[0]
+    if drive and re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        safe["resourcekey"] = key
+    return origin + path + ("?" + urlencode(safe) if safe else "")
 
 
 def pairing_url(target, socket):
@@ -93,12 +120,13 @@ async def browser_tools(client):
 
 
 class Notebook:
-    def __init__(self, target):
+    def __init__(self, target, call_timeout=DEFAULT_CALL_TIMEOUT):
         self.target = target
+        self.call_timeout = call_timeout
         self.socket = ColabWebSocketServer(on_connect=self.serve_browser)
         self.client = None
         self.tools = {}
-        self.ready = asyncio.Event()
+        self.settled = asyncio.Event()
         self.launch_task = None
         self.phase = "waiting_for_browser"
         self.closed = False
@@ -106,7 +134,7 @@ class Notebook:
     @property
     def connected(self):
         return (
-            self.ready.is_set()
+            self.phase == "ready"
             and self.socket.connection_live.is_set()
             and not self.closed
         )
@@ -120,29 +148,32 @@ class Notebook:
                 changed.set()
 
         self.phase = "handshaking"
+        self.settled.clear()
         try:
             async with ClientSession(
                 reader, writer, message_handler=on_message
             ) as client:
                 async with asyncio.timeout(30):
                     await client.initialize()
-                self.phase = "loading_tools"
                 while True:
-                    changed.clear()
-                    async with asyncio.timeout(20):
-                        self.tools = await browser_tools(client)
-                    if self.tools:
-                        self.client = client
-                        self.phase = "ready"
-                        self.ready.set()
-                        await changed.wait()
-                    else:
-                        self.phase = "loading_tools"
-                        self.ready.clear()
-                        await asyncio.sleep(0.5)
+                    self.phase = "loading_tools"
+                    self.settled.clear()
+                    # Bound each discovery round, never the lifetime of a ready tab.
+                    async with asyncio.timeout(TOOL_DISCOVERY_TIMEOUT):
+                        while True:
+                            changed.clear()
+                            async with asyncio.timeout(20):
+                                self.tools = await browser_tools(client)
+                            if self.tools:
+                                break
+                            await asyncio.sleep(0.5)
+                    self.client = client
+                    self.phase = "ready"
+                    self.settled.set()
+                    await changed.wait()
         finally:
             self.phase = "disconnected" if self.client else "handshake_failed"
-            self.ready.clear()
+            self.settled.set()
             self.client = None
             self.tools = {}
 
@@ -163,6 +194,8 @@ class Notebook:
             opened = False
         if self.phase == "opening":
             self.phase = "waiting_for_browser" if opened else "launch_failed"
+            if not opened:
+                self.settled.set()
 
     def status(self, *, sessions=None):
         names = sorted(self.tools) if self.connected else []
@@ -180,6 +213,17 @@ class Notebook:
             )
         elif phase in ("handshaking", "loading_tools"):
             message = "Browser connected. Waiting for Colab tools. Check colab_status shortly."
+        elif phase in ("disconnected", "handshake_failed"):
+            message = (
+                "Colab disconnected."
+                if phase == "disconnected"
+                else "Colab did not finish connecting or provide tools."
+            )
+            message += " Try reconnecting in the original tab."
+            if self.mode == "existing":
+                message += " If it closed, call open_colab_browser_connection with the same session to reopen the saved link."
+            else:
+                message += " Use the saved /drive/ link to recover. Call disconnect_colab before starting over."
         elif phase == "closed":
             message = "Session closed. Use a new session to open a notebook."
         else:
@@ -201,7 +245,9 @@ class Notebook:
             message += f" Open sessions: {', '.join(sessions)}."
         return reply(
             f"{phase}: {message}",
-            error=sessions is None and phase in ("closed", "launch_failed"),
+            error=sessions is None
+            and phase
+            in ("closed", "launch_failed", "handshake_failed", "disconnected"),
             result=self.connected,
             connected=self.connected,
             phase=phase,
@@ -216,6 +262,7 @@ class Notebook:
         if not self.closed and not self.socket.connection_live.is_set():
             if self.launch_task is None or self.phase == "launch_failed":
                 self.phase = "opening"
+                self.settled.clear()
                 self.launch_task = asyncio.create_task(self.launch())
             if not self.launch_task.done():
                 # Give fast browser failures a chance to be reported immediately.
@@ -223,14 +270,14 @@ class Notebook:
         if wait_seconds and not self.closed and self.phase != "launch_failed":
             # A timeout cancels only this event waiter, never the listener.
             try:
-                await asyncio.wait_for(self.ready.wait(), wait_seconds)
+                await asyncio.wait_for(self.settled.wait(), wait_seconds)
             except TimeoutError:
                 pass
         return self.status()
 
     async def close(self):
         self.closed = True
-        self.ready.set()
+        self.settled.set()
         if self.launch_task and not self.launch_task.done():
             self.launch_task.cancel()
             await asyncio.gather(self.launch_task, return_exceptions=True)
@@ -239,13 +286,9 @@ class Notebook:
     async def call(self, name, arguments):
         client = self.client
         if not self.connected or not client:
-            return reply(
-                "Call open_colab_browser_connection and connect in Colab first.",
-                error=True,
-            )
+            return reply(self.status().content[0].text, error=True)
+        timeout = arguments.pop("timeout", self.call_timeout)
         if name in ("execute_cell", "run_code_cell"):
-            if ("cellId" in arguments) == ("cellIndex" in arguments):
-                return reply("Supply exactly one cellId or cellIndex.", error=True)
             for candidate in dict.fromkeys((name, "run_code_cell", "execute_cell")):
                 if candidate not in self.tools:
                     continue
@@ -273,9 +316,33 @@ class Notebook:
             return reply("Colab requires: " + ", ".join(sorted(missing)), error=True)
         try:
             # Preserve rich content, structured results and tool errors. Never replay a write.
-            return await client.call_tool(name, arguments, read_timeout_seconds=240)
+            return await client.call_tool(name, arguments, read_timeout_seconds=timeout)
+        except MCPError as exc:
+            if exc.code == types.REQUEST_TIMEOUT:
+                reason = f"Colab call timed out after {timeout}s."
+            elif exc.code == types.CONNECTION_CLOSED:
+                reason = "Colab connection closed."
+            else:
+                # Never return RPC data, pairing credentials or a shared URL.
+                message = " ".join(exc.message.split()).replace(
+                    self.socket.token, "[redacted]"
+                )
+                message = re.sub(
+                    r"(?i)(?:https?://|mcpProxyToken=|access_token=|resourcekey=)\S+",
+                    "[redacted]",
+                    message,
+                )
+                return reply(
+                    f"Colab error {exc.code}: {message[:300]}",
+                    error=True,
+                    code=exc.code,
+                )
+            return reply(
+                f"{reason} Check the notebook before retrying. The action may have completed.",
+                error=True,
+                code=exc.code,
+            )
         except (
-            MCPError,
             OSError,
             RuntimeError,
             ValueError,
@@ -291,12 +358,14 @@ class Notebook:
 
 
 class Bridge:
-    def __init__(self):
+    def __init__(self, call_timeout=DEFAULT_CALL_TIMEOUT):
+        self.call_timeout = call_timeout
         self.sessions = {}
         self.lock = asyncio.Lock()
+        self.closing = set()
         self.server = Server(
             "colab-mcp-plus",
-            version="1.2.0",
+            version=version("colab-mcp-plus"),
             instructions="Open once, ask the user to confirm in Colab and check colab_status before editing. Use a fresh session name for a new notebook.",
             on_list_tools=self.list_tools,
             on_call_tool=self.call_tool,
@@ -314,7 +383,11 @@ class Bridge:
         if params.name not in TOOLS:
             raise MCPError(code=types.INVALID_PARAMS, message="Unknown tool")
         args = dict(params.arguments or {})
+        problem = argument_error(params.name, args)
+        if problem:
+            return reply(problem, error=True)
         session = args.pop("session", "default")
+        retired = None
         async with self.lock:
             notebook = self.sessions.get(session)
             if params.name == STATUS:
@@ -348,15 +421,23 @@ class Bridge:
                             "Use a new session name or disconnect_colab first.",
                             error=True,
                         )
-                    await notebook.close()
-                    del self.sessions[session]
-                    notebook = None
-                if not notebook:
-                    if len(self.sessions) >= MAX_SESSIONS:
+                    retired = notebook
+                elif (
+                    notebook
+                    and notebook.mode == "existing"
+                    and notebook.phase in ("disconnected", "handshake_failed")
+                    and not notebook.socket.connection_live.is_set()
+                ):
+                    # Only an explicit open may relaunch a known URL. Never
+                    # replay creation of a new notebook or a scratchpad.
+                    target = notebook.target
+                    retired = notebook
+                if not notebook or retired:
+                    if not retired and len(self.sessions) >= MAX_SESSIONS:
                         return reply(
                             "Close an unused session with disconnect_colab.", error=True
                         )
-                    notebook = Notebook(target)
+                    notebook = Notebook(target, self.call_timeout)
                     await notebook.socket.__aenter__()
                     self.sessions[session] = notebook
             elif not notebook:
@@ -365,11 +446,14 @@ class Bridge:
                     error=True,
                 )
             elif params.name == CLOSE:
-                del self.sessions[session]
-                await notebook.close()
-                return reply(
-                    "Bridge closed. Colab may still be using runtime resources."
-                )
+                retired = self.sessions.pop(session)
+        if retired:
+            task = asyncio.create_task(retired.close())
+            self.closing.add(task)
+            task.add_done_callback(self.closing.discard)
+            await asyncio.shield(task)
+        if params.name == CLOSE:
+            return reply("Bridge closed. Colab may still be using runtime resources.")
         if params.name == OPEN:
             return await notebook.open(args.get("wait_seconds", 0))
         return await notebook.call(params.name, args)
@@ -378,5 +462,15 @@ class Bridge:
         return self
 
     async def __aexit__(self, *exc):
-        await asyncio.gather(*(session.close() for session in self.sessions.values()))
+        remaining = list(self.sessions.values())
         self.sessions.clear()
+        results = await asyncio.gather(
+            *(session.close() for session in remaining),
+            *self.closing,
+            return_exceptions=True,
+        )
+        for error in results:
+            if isinstance(error, Exception):
+                logger.warning(
+                    "Could not close Colab listener (%s)", type(error).__name__
+                )
