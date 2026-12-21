@@ -187,6 +187,8 @@ Run by `cellId` to follow a long job. For example, ask your assistant to make th
 2. While either state persists, call `cell_status(session="report", cellId="CELL_ID", wait_seconds=45)`. Omit `wait_seconds` for an immediate check. The wait accepts 0–1,800 seconds and ends early when a tracked run completes. Allow up to 5 extra seconds for output reads. A slow read can leave the progress report without output.
 3. Check the result for `finished` or `error`. If you get `unknown` or `not_run`, inspect the tab before retrying. A browser-started cell with no output can look unstarted. The bridge infers state from its own requests, outputs and Colab's execution number.
 
+`rejected` means Colab declined the bridge's last run request. Check the tab before retrying. The bridge tracks the execution number and a SHA-256 digest of the output. Once either changes, `cell_status` uses the notebook's current state and output. A browser run that reproduces both values can go undetected.
+
 Keep the tab and server open. Repeating a run by ID within the same session while it is active returns progress. A client timeout or cancellation does not stop the cell. Use the Colab tab to interrupt it. After a disconnect or restart, tracking may be lost. Use `colab_status` for tracked IDs and `cell_status` to inspect a cell.
 
 Both `run_code_cell` and `execute_cell` accept `timeout` to change the initial wait by ID. The server option `--call-timeout` (default 240 seconds) applies to ordinary reads, edits and legacy runs by `cellIndex`. Index-based runs support a per-call timeout but have no progress tracking or duplicate protection. Both timeout options accept 1–86,400 whole seconds. Pairing has a separate wait.
@@ -426,6 +428,8 @@ open_colab_browser_connection(session="report", notebook_url="https://colab.rese
 1. 调用一次 `run_code_cell(session="report", cellId="CELL_ID")`。短任务直接返回结果。如果 50 秒后还没结束，会返回 `running`（运行中）或 `queued`（排队中）及当前可读的输出。
 2. 仍在运行或排队时，用 `cell_status(session="report", cellId="CELL_ID", wait_seconds=45)` 继续查看。省略 `wait_seconds` 会立即查询。可以指定等待 0 至 1,800 秒，服务跟踪的任务结束后会提前返回。给读取输出额外留出最多 5 秒，读取过慢时可能只返回状态。
 3. 看到 `finished`（完成）或 `error`（出错）后检查结果。遇到 `unknown`（无法确认）或 `not_run`（没有运行记录）时，先查看 Colab 页面再决定是否重跑。服务根据本次会话的请求、输出和执行编号推断状态。在网页上刚启动、还没输出的单元格也可能显示为 `not_run`。
+
+`rejected` 表示 Colab 拒绝了本服务上一次运行请求。重试前请先查看 Colab 页面。服务会记录执行编号和输出的 SHA-256 摘要。只要观察到任一项变化，`cell_status` 就会按笔记本当前状态返回结果。如果网页重跑后两项都相同，服务可能无法识别这次重跑。
 
 请保持标签页和服务开启。在同一会话中重复请求运行仍在执行的同一 ID，只会返回进度。客户端超时或取消等待后，代码可以继续执行。要中止代码，请在 Colab 页面操作。断线或服务重启后可能丢失跟踪记录。可用 `colab_status` 查看正在跟踪的 ID，用 `cell_status` 查看单元格。
 

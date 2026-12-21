@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Follow cell runs that outlast one client call. In memory only, nothing is saved."""
 
+import hashlib
 import json
 import re
 import time
@@ -26,6 +27,9 @@ MESSAGES = {
     "Do not run the cell again.",
     "finished": "Finished.",
     "error": "The cell raised an error.",
+    "rejected": "Colab rejected this server's last run request. A browser run may "
+    "have produced the same execution number and output. Check the Colab tab "
+    "before retrying.",
     "not_run": "No output and no execution number. The cell has not run, or someone "
     "started it in the browser and it has not printed anything yet.",
     "unknown": "This server did not see the run end. The cell may still be running. "
@@ -42,17 +46,31 @@ class Run:
         self.ended = None
         self.failed = False
         self.execution_count_at_failure = _UNREAD
+        self.output_digest_at_failure = None
 
-    def observe_count(self, cell):
+    def observe_cell(self, cell):
         """Return whether a browser execution has superseded this rejection."""
-        if not self.failed or not cell or "execution_count" not in cell:
+        if not self.failed or not cell:
             return False
-        count = cell["execution_count"]
-        # If the read at rejection failed, use the first reliable read as a
-        # baseline. Its output might still belong to an older success.
-        if self.execution_count_at_failure is _UNREAD:
-            self.execution_count_at_failure = count
-        return count != self.execution_count_at_failure
+        # Establish each baseline on its first reliable read. Colab explicitly
+        # clears the execution number to None when it queues a cell.
+        if "execution_count" in cell:
+            count = cell["execution_count"]
+            if self.execution_count_at_failure is _UNREAD:
+                self.execution_count_at_failure = count
+            elif count != self.execution_count_at_failure:
+                return True
+
+        # A restarted runtime can reuse the number. Compare the full output,
+        # including images, without retaining the output itself.
+        outputs = cell.get("outputs")
+        if not isinstance(outputs, list):
+            return False
+        data = json.dumps(outputs, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(data.encode()).digest()
+        if self.output_digest_at_failure is None:
+            self.output_digest_at_failure = digest
+        return digest != self.output_digest_at_failure
 
     @property
     def active(self):

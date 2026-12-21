@@ -121,7 +121,8 @@ TOOLS = {
         tool(
             CELL_STATUS,
             "Check one cell without running it. Returns its state (queued, running, finished, "
-            "error, not_run or unknown) and latest output, also while it runs.",
+            "error, rejected, not_run or unknown) and available output. For rejected, "
+            "check the Colab tab before retrying.",
             {
                 "cellId": CELL_ID,
                 "wait_seconds": {

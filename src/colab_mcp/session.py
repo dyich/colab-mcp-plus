@@ -360,7 +360,7 @@ class Notebook:
             if self.client is client and self.reads_outputs:
                 with suppress(*CALL_ERRORS):
                     async with asyncio.timeout(READ_TIMEOUT):
-                        run.observe_count(await self.read_cell(cell_id))
+                        run.observe_cell(await self.read_cell(cell_id))
 
         async def execute():
             try:
@@ -378,7 +378,7 @@ class Notebook:
                 run.ended = time.monotonic()
 
         def release(task):
-            if task.cancelled() or task.exception() or not keep_result:
+            if task.cancelled() or task.exception() or run.failed or not keep_result:
                 run.task = None  # Colab keeps the output. Free it here.
 
         task = run.task = asyncio.create_task(execute())
@@ -436,14 +436,17 @@ class Notebook:
                     "Cannot find this cell. Check get_cells for its current ID.",
                     error=True,
                 )
-        elif run and run.task and not run.active:
+        elif run and run.task and not run.active and not run.failed:
             return with_images(run.task.result())
         elif not run:
             return reply(
                 "This Colab frontend cannot return outputs. Look at the Colab tab.",
                 error=True,
             )
-        if run and run.observe_count(cell):
+        if run and run.failed:
+            if not run.observe_cell(cell):
+                # Unchanged output, including a traceback, may predate the request.
+                return report(cell_id, "rejected", run)
             # Drop the rejected run's timing too. Another MCP run may have
             # replaced it while we were reading the notebook.
             if self.runs.get(cell_id) is run:
@@ -453,9 +456,6 @@ class Notebook:
             other.active and other.started < run.started for other in self.runs.values()
         )
         state = state_of(run, cell, earlier)
-        if run and run.failed and state != "error":
-            # Do not attribute stale output from a previous run to this failure.
-            return report(cell_id, "error", run, note="Colab reported a tool error.")
         return report(cell_id, state, run, cell, note)
 
     async def call(self, name, arguments):

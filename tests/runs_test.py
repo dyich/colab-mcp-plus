@@ -201,41 +201,110 @@ async def test_rejection_only_applies_until_browser_rerun(
         if check_first:
             for _ in range(2):
                 current = await status(bridge, "a")
-                assert current["state"] == "error" and "outputs" not in current
+                assert current["state"] == "rejected" and "outputs" not in current
+                assert "raised an error" not in current["message"]
 
-        page.cells["a"].update(execution_count=8, outputs=[stream("new output")])
+        # A different execution number is sufficient even with identical output.
+        page.cells["a"]["execution_count"] = 8
         for _ in range(2):
             current = await status(bridge, "a")
             assert current["state"] == "finished"
-            assert current["outputs"][0]["text"] == "new output"
+            assert current["outputs"][0]["text"] == "old output"
             assert "seconds" not in current
         assert page.started == ["a"]
 
 
+async def reject_cell(bridge, page):
+    running = asyncio.create_task(call(bridge, "execute_cell", cellId="a"))
+    while not page.waiting:
+        await asyncio.sleep(0.01)
+    await respond(page.ws, page.waiting.pop("a"), {"content": [], "isError": True})
+    result = await running
+    assert result.is_error and not result.content
+
+
 @pytest.mark.asyncio
-async def test_rejection_survives_unavailable_execution_count(browser, monkeypatch):
+async def test_rerun_reuses_number_with_different_output(browser):
+    async with notebook("a") as (bridge, page):
+        page.cells["a"].update(execution_count=1, outputs=[stream("old")])
+        await reject_cell(bridge, page)
+        # The runtime restarted and completed its first cell between polls.
+        page.cells["a"]["outputs"] = [stream("new")]
+        current = await status(bridge, "a")
+        assert current["state"] == "finished" and "seconds" not in current
+        assert current["outputs"][0]["text"] == "new"
+        assert page.started == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_rejection_compares_full_output_without_retaining_it(browser):
+    async with notebook("a") as (bridge, page):
+        tail = "x" * STATUS_CHARS
+        page.cells["a"].update(execution_count=1, outputs=[stream("old" + tail)])
+        await reject_cell(bridge, page)
+        run = bridge.sessions["default"].runs["a"]
+        assert run.task is None and len(run.output_digest_at_failure) == 32
+        assert tail not in repr(vars(run))
+        # A partial read is not evidence that Colab cleared the output.
+        del page.cells["a"]["outputs"]
+        assert (await status(bridge, "a"))["state"] == "rejected"
+        page.cells["a"]["outputs"] = [stream("new" + tail)]
+        assert (await status(bridge, "a"))["state"] == "finished"
+
+
+@pytest.mark.asyncio
+async def test_rejection_without_output_support(browser):
+    async with notebook("a", offered=(RUN, spec("get_cells"))) as (bridge, page):
+        await reject_cell(bridge, page)
+        current = await status(bridge, "a")
+        assert current["state"] == "rejected" and "outputs" not in current
+        assert page.reads == []
+
+
+@pytest.mark.asyncio
+async def test_rejection_hides_unchanged_error_but_reports_a_new_one(browser):
+    async with notebook("a") as (bridge, page):
+        old = {"output_type": "error", "ename": "ValueError", "evalue": "old"}
+        page.cells["a"].update(execution_count=1, outputs=[old])
+        await reject_cell(bridge, page)
+        page.cells["a"]["outputs"] = [dict(reversed(old.items()))]
+        current = await status(bridge, "a")
+        assert current["state"] == "rejected" and "outputs" not in current
+        assert "Colab tab" in current["message"]
+        page.cells["a"]["outputs"] = [dict(old, evalue="new")]
+        current = await status(bridge, "a")
+        assert current["state"] == "error"
+        assert current["outputs"][0]["evalue"] == "new"
+
+
+@pytest.mark.asyncio
+async def test_cleared_number_retires_rejection_even_if_both_values_recur(browser):
+    async with notebook("a") as (bridge, page):
+        page.cells["a"]["execution_count"] = 1
+        await reject_cell(bridge, page)
+        page.cells["a"]["execution_count"] = None
+        assert (await status(bridge, "a"))["state"] == "not_run"
+        page.cells["a"]["execution_count"] = 1
+        assert (await status(bridge, "a"))["state"] == "finished"
+
+
+@pytest.mark.asyncio
+async def test_rejection_uses_first_reliable_read(browser, monkeypatch):
     async with notebook("a") as (bridge, page):
         page.cells["a"].update(execution_count=7, outputs=[stream("old output")])
         with monkeypatch.context() as patch:
             book = bridge.sessions["default"]
             patch.setattr(book, "read_cell", AsyncMock(side_effect=TimeoutError))
-            running = asyncio.create_task(call(bridge, "execute_cell", cellId="a"))
-            while not page.waiting:
-                await asyncio.sleep(0.01)
-            await respond(
-                page.ws, page.waiting.pop("a"), {"content": [], "isError": True}
-            )
-            result = await running
-            assert result.is_error and not result.content
+            await reject_cell(bridge, page)
             book.read_cell.assert_awaited_once_with("a")
 
+        for _ in range(2):
+            current = await status(bridge, "a")
+            assert current["state"] == "rejected" and "outputs" not in current
+        page.cells["a"]["outputs"] = [stream("new output")]
         current = await status(bridge, "a")
-        assert current["state"] == "error" and "outputs" not in current
-        # Colab clears the number when queuing. It can reuse 7 after a restart.
-        page.cells["a"].update(execution_count=None, outputs=[])
-        assert (await status(bridge, "a"))["state"] == "not_run"
-        page.cells["a"].update(execution_count=7, outputs=[stream("new output")])
-        assert (await status(bridge, "a"))["state"] == "finished"
+        assert current["state"] == "finished"
+        assert current["outputs"][0]["text"] == "new output"
 
 
 @pytest.mark.asyncio
