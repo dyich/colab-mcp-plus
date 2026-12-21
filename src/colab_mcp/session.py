@@ -21,6 +21,7 @@ import logging
 import re
 import time
 import webbrowser
+from contextlib import suppress
 from importlib.metadata import version
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit, urlunsplit
 
@@ -352,19 +353,26 @@ class Notebook:
         run = self.runs[cell_id] = Run()
         keep_result = not self.reads_outputs
 
+        async def rejected():
+            run.failed = True
+            # The browser can rerun the cell before the first status request.
+            # A missing snapshot must not mask the original rejection.
+            if self.client is client and self.reads_outputs:
+                with suppress(*CALL_ERRORS):
+                    async with asyncio.timeout(READ_TIMEOUT):
+                        run.observe_count(await self.read_cell(cell_id))
+
         async def execute():
             try:
                 result = await client.call_tool(
                     name, arguments, read_timeout_seconds=MAX_CALL_TIMEOUT
                 )
-                run.failed = bool(result.is_error)
+                if result.is_error:
+                    await rejected()
                 return result
             except MCPError as exc:
-                # A rejected request can leave a previous execution number in Colab.
-                run.failed = exc.code not in (
-                    types.CONNECTION_CLOSED,
-                    types.REQUEST_TIMEOUT,
-                )
+                if exc.code not in (types.CONNECTION_CLOSED, types.REQUEST_TIMEOUT):
+                    await rejected()
                 raise
             finally:
                 run.ended = time.monotonic()
@@ -435,6 +443,12 @@ class Notebook:
                 "This Colab frontend cannot return outputs. Look at the Colab tab.",
                 error=True,
             )
+        if run and run.observe_count(cell):
+            # Drop the rejected run's timing too. Another MCP run may have
+            # replaced it while we were reading the notebook.
+            if self.runs.get(cell_id) is run:
+                del self.runs[cell_id]
+            run = None
         earlier = bool(run) and any(
             other.active and other.started < run.started for other in self.runs.values()
         )

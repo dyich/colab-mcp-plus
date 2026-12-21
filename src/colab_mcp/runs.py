@@ -15,6 +15,7 @@ RUN_WAIT = 50
 READ_TIMEOUT = 5
 STATUS_CHARS = 4000
 STATUS_IMAGES = 3
+_UNREAD = object()  # None is a valid execution count for an unrun cell.
 TEXT_TYPES = ("text/plain", "text/markdown", "text/latex")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -40,6 +41,18 @@ class Run:
         self.started = time.monotonic()
         self.ended = None
         self.failed = False
+        self.execution_count_at_failure = _UNREAD
+
+    def observe_count(self, cell):
+        """Return whether a browser execution has superseded this rejection."""
+        if not self.failed or not cell or "execution_count" not in cell:
+            return False
+        count = cell["execution_count"]
+        # If the read at rejection failed, use the first reliable read as a
+        # baseline. Its output might still belong to an older success.
+        if self.execution_count_at_failure is _UNREAD:
+            self.execution_count_at_failure = count
+        return count != self.execution_count_at_failure
 
     @property
     def active(self):

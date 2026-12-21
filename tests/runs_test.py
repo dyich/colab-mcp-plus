@@ -5,7 +5,7 @@ import asyncio
 import base64
 import json
 from contextlib import asynccontextmanager
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from mcp_types import CallToolResult, TextContent
@@ -174,9 +174,12 @@ async def test_slow_progress_read_keeps_run_alive(browser, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rpc_error", [False, True])
-async def test_rejected_run_never_reports_previous_success(browser, rpc_error):
+@pytest.mark.parametrize("previous,check_first", [(7, True), (7, False), (None, True)])
+async def test_rejection_only_applies_until_browser_rerun(
+    browser, rpc_error, previous, check_first
+):
     async with notebook("a") as (bridge, page):
-        page.cells["a"].update(execution_count=7, outputs=[stream("old output")])
+        page.cells["a"].update(execution_count=previous, outputs=[stream("old output")])
         running = asyncio.create_task(call(bridge, "run_code_cell", cellId="a"))
         while not page.waiting:
             await asyncio.sleep(0.01)
@@ -194,8 +197,45 @@ async def test_rejected_run_never_reports_previous_success(browser, rpc_error):
         else:
             await respond(page.ws, request, {"content": [], "isError": True})
         assert (await running).is_error
+        # A browser run can finish before the first status request.
+        if check_first:
+            for _ in range(2):
+                current = await status(bridge, "a")
+                assert current["state"] == "error" and "outputs" not in current
+
+        page.cells["a"].update(execution_count=8, outputs=[stream("new output")])
+        for _ in range(2):
+            current = await status(bridge, "a")
+            assert current["state"] == "finished"
+            assert current["outputs"][0]["text"] == "new output"
+            assert "seconds" not in current
+        assert page.started == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_rejection_survives_unavailable_execution_count(browser, monkeypatch):
+    async with notebook("a") as (bridge, page):
+        page.cells["a"].update(execution_count=7, outputs=[stream("old output")])
+        with monkeypatch.context() as patch:
+            book = bridge.sessions["default"]
+            patch.setattr(book, "read_cell", AsyncMock(side_effect=TimeoutError))
+            running = asyncio.create_task(call(bridge, "execute_cell", cellId="a"))
+            while not page.waiting:
+                await asyncio.sleep(0.01)
+            await respond(
+                page.ws, page.waiting.pop("a"), {"content": [], "isError": True}
+            )
+            result = await running
+            assert result.is_error and not result.content
+            book.read_cell.assert_awaited_once_with("a")
+
         current = await status(bridge, "a")
         assert current["state"] == "error" and "outputs" not in current
+        # Colab clears the number when queuing. It can reuse 7 after a restart.
+        page.cells["a"].update(execution_count=None, outputs=[])
+        assert (await status(bridge, "a"))["state"] == "not_run"
+        page.cells["a"].update(execution_count=7, outputs=[stream("new output")])
+        assert (await status(bridge, "a"))["state"] == "finished"
 
 
 @pytest.mark.asyncio
