@@ -197,7 +197,7 @@ Both `run_code_cell` and `execute_cell` accept `timeout` to change the initial w
 
 ### Output and images
 
-A completed run returns about 20,000 characters of text at most, keeping the newest output. Large results may omit rich formats such as HTML. Use the notebook for the complete output. On tabs that support reading outputs, `cell_status` summarizes the latest 4,000 characters and three images. Older tabs can return the bounded result from memory.
+A completed run returns about 20,000 characters of text at most, keeping the newest output. The budget includes JSON escaping and per-output fields. Long streams keep their `outputs` list, with a trailing error and its `ename` in a separate item. Large results may omit rich formats such as HTML. Use the notebook for the complete output. On tabs that support reading outputs, `cell_status` summarizes the latest 4,000 characters and three images. Older tabs can return the bounded result from memory.
 
 PNG and JPEG figures are separate MCP image blocks, up to 10 per regular result and 5,000,000 base64 characters per image. SVG and interactive plots are not converted. The 64 MiB WebSocket limit applies **before** summarization or local cell selection. Reduce displayed output or save large results in the runtime.
 
@@ -447,7 +447,7 @@ open_colab_browser_connection(session="report", notebook_url="https://colab.rese
 
 ### 输出与图片
 
-运行完成后直接返回的结果最多保留约 20,000 个字符，优先保留最新输出。过长时可能省略 HTML 等富文本，完整内容请在笔记本中查看。如果 Colab 页面支持读取输出，`cell_status` 会摘要返回最近约 4,000 个字符和 3 张图片。较旧的页面不支持读取输出时，服务可从内存返回已限制长度的运行结果。
+运行完成后直接返回的结果最多保留约 20,000 个字符，优先保留最新输出。长度按 JSON 转义后的文本和输出字段计算。即使日志有大量短行，也会保留 `outputs` 列表，末尾的报错仍是带有 `ename` 的独立 `error` 项。过长时可能省略 HTML 等富文本，完整内容请在笔记本中查看。如果 Colab 页面支持读取输出，`cell_status` 会摘要返回最近约 4,000 个字符和 3 张图片。较旧的页面不支持读取输出时，服务可从内存返回已限制长度的运行结果。
 
 PNG 和 JPEG 会作为 MCP 图片单独返回，常规结果最多附 10 张，每张图片的 Base64 编码上限为 5,000,000 个字符。SVG 和交互式图表不转换。单条 WebSocket 入站消息的 64 MiB 上限在摘要和截取单元格范围之前生效。输出太大时请减少显示内容，或将结果保存到运行时文件。
 

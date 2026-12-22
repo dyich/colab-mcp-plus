@@ -116,14 +116,38 @@ def _screen(text):
     return "\n".join(line.rstrip("\r").rsplit("\r", 1)[-1] for line in lines)
 
 
-def latest(outputs, limit=STATUS_CHARS, images=STATUS_IMAGES):
+def _compact(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _json_tail(text, limit):
+    """Choose a suffix of the original string that fits after JSON escaping."""
+    suffix = text[-limit:] if limit else ""
+    if len(_compact(suffix)) - 2 <= limit:
+        return suffix
+    # Measure at most the last 20k characters, even for a multi-megabyte stream.
+    lo, hi = 0, len(suffix)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if len(_compact(suffix[mid:])) - 2 > limit:
+            lo = mid + 1
+        else:
+            hi = mid
+    return suffix[lo:]
+
+
+def latest(outputs, limit=STATUS_CHARS, images=STATUS_IMAGES, *, encoded=False):
     """Keep the newest output within the limit. Say what was left out."""
     kept, skipped = [], 0
 
     def tail(text):
         nonlocal limit
-        short = text[-limit:] if limit else ""
-        limit -= len(short)
+        if encoded:
+            short = _json_tail(text, limit)
+            limit -= len(_compact(short)) - 2
+        else:
+            short = text[-limit:] if limit else ""
+            limit -= len(short)
         cut = len(text) - len(short)
         return f"[{cut} earlier characters omitted]\n{short}" if cut else short
 
@@ -136,6 +160,7 @@ def latest(outputs, limit=STATUS_CHARS, images=STATUS_IMAGES):
         if not limit and not (pictures and images):
             skipped += 1
             continue
+        before = limit
         item = {"output_type": kind}
         if kind == "stream":
             item["text"] = tail(_screen(_text(output.get("text"))))
@@ -155,8 +180,21 @@ def latest(outputs, limit=STATUS_CHARS, images=STATUS_IMAGES):
             left_out = sorted(data.keys() - shown.keys())
             if left_out:
                 item["omitted_types"] = left_out
+        if encoded:
+            # Some tabs send each line as a separate stream. Charge the keys,
+            # separators and omission markers too, before taking an older item.
+            limit = max(0, before - len(_compact(item)) - 1)
         kept.append(item)
     return kept[::-1], skipped
+
+
+def _fit_cells(originals, remaining):
+    """Always work from the original output lists, including on a tighter second pass."""
+    for cell, outputs in reversed(originals):
+        cell["outputs"], skipped = latest(outputs, remaining, MAX_IMAGES, encoded=True)
+        remaining = max(0, remaining - len(_compact(cell["outputs"])))
+        if skipped:
+            cell["earlier_outputs_omitted"] = skipped
 
 
 def _shorten(text, limit):
@@ -166,8 +204,9 @@ def _shorten(text, limit):
     except (ValueError, RecursionError):
         cut = len(text) - limit
         return f"[{cut} earlier characters omitted]\n{text[cut:]}"
-    remaining = limit
-    for cell in reversed(list(cells_with_outputs(payload))):
+    cells = list(cells_with_outputs(payload))
+    originals = []
+    for cell in cells:
         outputs = cell["outputs"]
         # Do not erase an unfamiliar frontend's output by guessing its shape.
         if any(
@@ -179,26 +218,35 @@ def _shorten(text, limit):
             for item in outputs
         ):
             continue
-        cell["outputs"], skipped = latest(outputs, remaining, MAX_IMAGES)
-        remaining = max(
-            0, remaining - len(json.dumps(cell["outputs"], ensure_ascii=False))
-        )
-        if skipped:
-            cell["earlier_outputs_omitted"] = skipped
-    preview = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        originals.append((cell, outputs))
+    _fit_cells(originals, limit)
+    preview = _compact(payload)
+    if originals and limit + 512 < len(preview) < 2 * limit:
+        # Allow for cell metadata and picture references outside the text budget.
+        _fit_cells(originals, limit - (len(preview) - limit))
+        preview = _compact(payload)
     if len(preview) <= limit + 512:
         return preview
-    # Large metadata, very many tiny outputs or a different frontend schema.
-    # Keep the preview valid JSON even when the original result is unfamiliar.
-    tail = text[-limit:]
-    # Escaping quotes and backslashes in an already encoded string can double it.
-    extra = len(json.dumps(tail, ensure_ascii=False)) - 2 - limit
-    if extra > 0:
-        tail = tail[-max(limit // 2, limit - extra, 1) :]
-    return json.dumps(
-        {"earlier_characters_omitted": len(text) - len(tail), "tail": tail},
-        ensure_ascii=False,
-    )
+    if originals and len(originals) == len(cells):
+        # Oversized cell metadata must not bury the last execution error in raw JSON.
+        cell, outputs = next(
+            (pair for pair in reversed(originals) if pair[1]), originals[-1]
+        )
+        summary = {"metadata_omitted": True}
+        for key in ("cellId", "id"):
+            if isinstance(cell.get(key), str) and len(cell[key]) <= 128:
+                summary[key] = cell[key]
+        _fit_cells([(summary, outputs)], limit)
+        if len(_compact(summary)) > limit + 512:
+            _fit_cells([(summary, outputs)], limit // 2)
+        if isinstance(payload, list):
+            return _compact([summary])
+        if "outputs" not in payload:
+            return _compact({"cells": [summary]})
+        return _compact(summary)
+    # Preserve unfamiliar results as a bounded, valid JSON string.
+    tail = _json_tail(text, limit)
+    return _compact({"earlier_characters_omitted": len(text) - len(tail), "tail": tail})
 
 
 def finished_result(result):

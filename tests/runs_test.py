@@ -576,6 +576,79 @@ def test_large_result_keeps_small_rich_text_when_only_the_image_is_large():
     assert body(result)["outputs"][0]["data"]["text/html"] == "<b>keep</b>"
 
 
+@pytest.mark.parametrize(
+    "line", ["Epoch 12/50 loss: 0.123456\n", "a\n", '\t"\\\n', "中\n", "\x01"]
+)
+@pytest.mark.parametrize("failed", [True, False])
+def test_long_short_lines_keep_outputs_and_error(line, failed):
+    outputs = [stream(line * (400000 // len(line)) + "FINISH")]
+    error = {
+        "output_type": "error",
+        "ename": "ValueError",
+        "evalue": "bad input",
+        "traceback": ["line 12"],
+    }
+    if failed:
+        outputs.append(error)
+    data = {"cellId": "run1", "outputs": outputs}
+    result = finished_result(
+        CallToolResult(content=[TextContent(text=json.dumps(data))])
+    )
+    preview = body(result)
+    assert "tail" not in preview
+    assert preview["cellId"] == "run1"
+    assert preview["outputs"][0]["text"].endswith(line + "FINISH")
+    assert preview["outputs"][0]["text"].count("omitted") == 1
+    if failed:
+        assert preview["outputs"][-1] == {**error, "traceback": "line 12"}
+    assert len(result.content[0].text) <= RESULT_CHARS + 512
+
+
+def test_fragmented_stream_respects_serialized_budget_and_keeps_error():
+    outputs = [stream(f"step {i}\n") for i in range(15000)]
+    outputs.append({"output_type": "error", "ename": "ValueError", "evalue": "bad"})
+    original = CallToolResult(content=[], structured_content={"outputs": outputs})
+    result = finished_result(original)
+    data = body(result)
+    assert data["outputs"][-1]["ename"] == "ValueError"
+    assert data["outputs"][-2]["text"] == "step 14999\n"
+    assert data["earlier_outputs_omitted"] + len(data["outputs"]) == len(outputs)
+    assert len(result.content[0].text) <= RESULT_CHARS + 512
+
+
+def test_large_result_preserves_cells_and_images_when_reducing_budget():
+    cells = [{"id": str(i), "outputs": [stream("short")]} for i in range(12)]
+    cells[-1]["outputs"] = [picture() for _ in range(MAX_IMAGES)] + [
+        stream("epoch\n" * 70000),
+        {"output_type": "error", "ename": "ValueError", "evalue": "bad"},
+    ]
+    result = finished_result(
+        CallToolResult(content=[], structured_content={"cells": cells})
+    )
+    data = body(result)
+    assert len(data["cells"]) == len(cells)
+    last = data["cells"][-1]
+    assert last["id"] == "11"
+    assert last["outputs"][-1]["ename"] == "ValueError"
+    assert last["outputs"][-2]["text"].count("omitted") == 1
+    assert len(result.content) == MAX_IMAGES + 1
+    assert len(result.content[0].text) <= RESULT_CHARS + 512
+
+
+def test_large_metadata_does_not_hide_cell_error():
+    payload = {
+        "source": "a" * 60000,
+        "outputs": [
+            stream("step\n" * 90000),
+            {"output_type": "error", "ename": "ValueError", "evalue": "bad"},
+        ],
+    }
+    result = finished_result(CallToolResult(content=[], structured_content=payload))
+    assert body(result)["outputs"][-1]["ename"] == "ValueError"
+    assert body(result)["metadata_omitted"]
+    assert len(result.content[0].text) <= RESULT_CHARS + 512
+
+
 @pytest.mark.parametrize("nested", [True, False])
 def test_unrecognized_json_is_still_bounded_and_valid(nested):
     data = {"message": ("\\" if nested else "a") * 90000 + "last"}
