@@ -27,11 +27,11 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit, urlunspl
 
 import anyio
 import mcp_types as types
-from mcp import ClientSession, MCPError
+from mcp import ClientSession, ConnectionClosedError, MCPError, RequestTimeoutError
 from mcp.server.lowlevel.server import Server
 
 from .images import with_images
-from .runs import READ_TIMEOUT, RUN_WAIT, Run, report, state_of
+from .runs import READ_TIMEOUT, RUN_WAIT, Run, finished_result, report, state_of
 from .tools import (
     CELL_STATUS,
     CLOSE,
@@ -52,6 +52,7 @@ from .websocket_server import (
 MAX_SESSIONS = 8
 POSITION_TOOLS = {"add_code_cell", "add_text_cell", "move_cell"}
 TOOL_DISCOVERY_TIMEOUT = 60
+TOOL_LIST_TIMEOUT = 20
 NEW_NOTEBOOK = COLAB + "/notebook#create=true"
 SCRATCHPAD = COLAB + SCRATCH_PATH
 logger = logging.getLogger(__name__)
@@ -149,6 +150,32 @@ def cell_list(result):
     return None
 
 
+def cell_range(result, start, end):
+    """Apply inclusive bounds consistently even on tabs without range support."""
+    if result.is_error:
+        return result
+    cells = cell_list(result)
+    if cells is None:
+        return reply(
+            "Colab did not return a readable cell list. Cannot select a range.",
+            error=True,
+        )
+    data = {
+        "cells": cells[int(start) : None if end is None else int(end) + 1],
+        "cellIndexStart": start,
+        "totalCells": len(cells),
+    }
+    text = json.dumps(data, ensure_ascii=False)
+    return result.model_copy(
+        update={
+            "content": [types.TextContent(text=text)],
+            "structured_content": data
+            if result.structured_content is not None
+            else None,
+        }
+    )
+
+
 async def browser_tools(client):
     tools = {}
     params = None
@@ -183,6 +210,21 @@ class Notebook:
             and not self.closed
         )
 
+    async def discover(self, client):
+        """Wait until Colab offers tools. One slow answer is not a failure."""
+        async with asyncio.timeout(TOOL_DISCOVERY_TIMEOUT):
+            while True:
+                with suppress(TimeoutError, RequestTimeoutError):
+                    async with asyncio.timeout(TOOL_LIST_TIMEOUT):
+                        tools = await browser_tools(client)
+                    if tools:
+                        return tools
+                    # Colab withdrew its tools, so the tab is not ready for now.
+                    self.tools = {}
+                    self.phase = "loading_tools"
+                    self.settled.clear()
+                await asyncio.sleep(0.5)
+
     async def serve_browser(self, reader, writer):
         """This callback and its MCP client belong to the socket, never a UI waiter."""
         changed = asyncio.Event()
@@ -195,22 +237,26 @@ class Notebook:
         self.settled.clear()
         try:
             async with ClientSession(
-                reader, writer, message_handler=on_message
+                # Bound the SDK's own schema lookups if a tool disappears
+                # while awaiting a result. Calls pass their own timeouts.
+                reader,
+                writer,
+                message_handler=on_message,
+                read_timeout_seconds=30,
             ) as client:
                 async with asyncio.timeout(30):
                     await client.initialize()
+                self.phase = "loading_tools"
                 while True:
-                    self.phase = "loading_tools"
-                    self.settled.clear()
-                    # Bound each discovery round, never the lifetime of a ready tab.
-                    async with asyncio.timeout(TOOL_DISCOVERY_TIMEOUT):
-                        while True:
-                            changed.clear()
-                            async with asyncio.timeout(20):
-                                self.tools = await browser_tools(client)
-                            if self.tools:
-                                break
-                            await asyncio.sleep(0.5)
+                    changed.clear()
+                    try:
+                        self.tools = await self.discover(client)
+                    except TimeoutError:
+                        if self.phase != "ready":
+                            raise
+                        # A busy or sleeping tab. Keep it, its runs and the last known
+                        # tools, and ask again.
+                        continue
                     self.client = client
                     self.phase = "ready"
                     self.settled.set()
@@ -369,9 +415,11 @@ class Notebook:
                 )
                 if result.is_error:
                     await rejected()
-                return result
+                # Older tabs keep this task's result in memory for cell_status.
+                return finished_result(result)
             except MCPError as exc:
-                if exc.code not in (types.CONNECTION_CLOSED, types.REQUEST_TIMEOUT):
+                # Only local transport failures leave the outcome uncertain.
+                if not isinstance(exc, (ConnectionClosedError, RequestTimeoutError)):
                     await rejected()
                 raise
             finally:
@@ -388,7 +436,7 @@ class Notebook:
         if task.cancelled():
             return self.status()
         if task.done():
-            return with_images(task.result())
+            return task.result()
         return await self.cell_status(cell_id)
 
     async def read_cell(self, cell_id):
@@ -437,7 +485,7 @@ class Notebook:
                     error=True,
                 )
         elif run and run.task and not run.active and not run.failed:
-            return with_images(run.task.result())
+            return run.task.result()
         elif not run:
             return reply(
                 "This Colab frontend cannot return outputs. Look at the Colab tab.",
@@ -487,6 +535,12 @@ class Notebook:
                 )
         if name not in self.tools:
             return reply(f"Colab did not offer {name}. Check colab_status.", error=True)
+        cut = None
+        if name == "get_cells" and arguments:
+            cut = (
+                arguments.pop("cellIndexStart", 0),
+                arguments.pop("cellIndexEnd", None),
+            )
         schema = self.tools[name].input_schema
         fields = schema.get("properties", {})
         if name == "add_code_cell" and "language" in fields:
@@ -526,15 +580,19 @@ class Notebook:
             result = await client.call_tool(
                 name, arguments, read_timeout_seconds=timeout
             )
+            if cut:
+                result = cell_range(result, *cut)
+            elif name in ("execute_cell", "run_code_cell"):
+                return finished_result(result)
             return with_images(result)
         except CALL_ERRORS as exc:
             return self.failure(exc, timeout)
 
     def failure(self, exc, timeout):
         if isinstance(exc, MCPError):
-            if exc.code == types.REQUEST_TIMEOUT:
+            if isinstance(exc, RequestTimeoutError):
                 reason = f"Colab call timed out after {timeout}s."
-            elif exc.code == types.CONNECTION_CLOSED:
+            elif isinstance(exc, ConnectionClosedError):
                 reason = "Colab connection closed."
             else:
                 # Never return RPC data, pairing credentials or a shared URL.

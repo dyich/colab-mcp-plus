@@ -1,7 +1,7 @@
 # Modified for Colab MCP Plus. Preserve the upstream authors and module name.
 [project]
 name = "colab-mcp-plus"
-version = "1.4.2"
+version = "1.5.0"
 description = "Community Colab browser bridge for Codex, Claude Code and Antigravity"
 readme = "README.md"
 license = "Apache-2.0"
@@ -14,8 +14,8 @@ requires-python = ">=3.11"
 dependencies = [
     "anyio>=4.5,<5",
     "jsonschema>=4.20,<5",
-    "mcp>=2.3.0,<3",
-    "mcp-types>=2.3.0,<3",
+    "mcp>=2.4.0,<3",
+    "mcp-types>=2.4.0,<3",
     "pydantic>=2.12.3,<3",
     "websockets>=15.0.1,<17",
 ]

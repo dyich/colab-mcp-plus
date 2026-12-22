@@ -8,7 +8,13 @@ import time
 
 from mcp_types import CallToolResult, TextContent
 
-from .images import IMAGE_TYPES, OMITTED_IMAGE, with_images
+from .images import (
+    IMAGE_TYPES,
+    MAX_IMAGES,
+    OMITTED_IMAGE,
+    cells_with_outputs,
+    with_images,
+)
 
 # Clients stop waiting on their own. Codex does so after 60 seconds by default.
 RUN_WAIT = 50
@@ -16,6 +22,8 @@ RUN_WAIT = 50
 READ_TIMEOUT = 5
 STATUS_CHARS = 4000
 STATUS_IMAGES = 3
+# A finished run is returned once, so keep more of it than a progress report does.
+RESULT_CHARS = 20000
 _UNREAD = object()  # None is a valid execution count for an unrun cell.
 TEXT_TYPES = ("text/plain", "text/markdown", "text/latex")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -149,6 +157,82 @@ def latest(outputs, limit=STATUS_CHARS, images=STATUS_IMAGES):
                 item["omitted_types"] = left_out
         kept.append(item)
     return kept[::-1], skipped
+
+
+def _shorten(text, limit):
+    """Preserve ordinary notebook results and provide a tail for unknown formats."""
+    try:
+        payload = json.loads(text)
+    except (ValueError, RecursionError):
+        cut = len(text) - limit
+        return f"[{cut} earlier characters omitted]\n{text[cut:]}"
+    remaining = limit
+    for cell in reversed(list(cells_with_outputs(payload))):
+        outputs = cell["outputs"]
+        # Do not erase an unfamiliar frontend's output by guessing its shape.
+        if any(
+            not isinstance(item, dict)
+            or (
+                item.get("output_type") not in ("stream", "error")
+                and not isinstance(item.get("data"), dict)
+            )
+            for item in outputs
+        ):
+            continue
+        cell["outputs"], skipped = latest(outputs, remaining, MAX_IMAGES)
+        remaining = max(
+            0, remaining - len(json.dumps(cell["outputs"], ensure_ascii=False))
+        )
+        if skipped:
+            cell["earlier_outputs_omitted"] = skipped
+    preview = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if len(preview) <= limit + 512:
+        return preview
+    # Large metadata, very many tiny outputs or a different frontend schema.
+    # Keep the preview valid JSON even when the original result is unfamiliar.
+    tail = text[-limit:]
+    # Escaping quotes and backslashes in an already encoded string can double it.
+    extra = len(json.dumps(tail, ensure_ascii=False)) - 2 - limit
+    if extra > 0:
+        tail = tail[-max(limit // 2, limit - extra, 1) :]
+    return json.dumps(
+        {"earlier_characters_omitted": len(text) - len(tail), "tail": tail},
+        ensure_ascii=False,
+    )
+
+
+def finished_result(result):
+    """Share one text budget across the result. Encoded images have separate limits."""
+    result = with_images(result)
+    blocks = list(result.content)
+    size = sum(len(b.text) for b in blocks if isinstance(b, TextContent))
+    if size <= RESULT_CHARS:
+        if result.structured_content is None:
+            return result
+        # The tab may supply only structured data or a short caption alongside it.
+        structured = json.dumps(result.structured_content, ensure_ascii=False)
+        if len(structured) <= RESULT_CHARS:
+            return result
+        blocks.append(TextContent(text=structured))
+    remaining = RESULT_CHARS
+    content = []
+    omitted = 0
+    for block in reversed(blocks):
+        if isinstance(block, TextContent):
+            if not remaining:
+                omitted += 1
+                continue
+            if len(block.text) > remaining:
+                block = block.model_copy(
+                    update={"text": _shorten(block.text, remaining)}
+                )
+            remaining = max(0, remaining - len(block.text))
+        content.append(block)
+    if omitted:
+        content.append(TextContent(text=f"[{omitted} earlier text blocks omitted]"))
+    return result.model_copy(
+        update={"content": content[::-1], "structured_content": None}
+    )
 
 
 def report(cell_id, state, run=None, cell=None, note=None):

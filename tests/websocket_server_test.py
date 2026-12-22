@@ -96,7 +96,8 @@ async def test_second_connection_rejected():
 
 
 @pytest.mark.asyncio
-async def test_incoming_message_handling():
+@pytest.mark.parametrize("size", [7, 17 * 1024 * 1024])
+async def test_incoming_message_handling(size):
     async with ColabWebSocketServer() as server:
         client = await websockets.connect(
             f"ws://127.0.0.1:{server.port}",
@@ -110,11 +111,11 @@ async def test_incoming_message_handling():
         test_message = JSONRPCResponse(
             jsonrpc="2.0",
             id="abc",
-            result={"result": "success"},
+            result={"result": "x" * size},
         )
         await client.send(test_message.model_dump_json())
 
-        received_msg = await asyncio.wait_for(server.read_stream.receive(), timeout=1)
+        received_msg = await asyncio.wait_for(server.read_stream.receive(), timeout=10)
         assert received_msg.message == test_message
 
         await client.close()

@@ -12,7 +12,15 @@ from mcp_types import CallToolResult, TextContent
 from session_test import call, respond, tab
 
 from colab_mcp.images import MAX_BASE64, MAX_IMAGES, with_images
-from colab_mcp.runs import READ_TIMEOUT, RUN_WAIT, STATUS_CHARS, latest, report
+from colab_mcp.runs import (
+    READ_TIMEOUT,
+    RESULT_CHARS,
+    RUN_WAIT,
+    STATUS_CHARS,
+    finished_result,
+    latest,
+    report,
+)
 from colab_mcp.session import Bridge
 from colab_mcp.tools import CLOSE, OPEN, STATUS
 
@@ -521,3 +529,58 @@ def test_latest_output_is_short_and_says_what_is_missing():
         "2",
         "3",
     ]
+
+
+@pytest.mark.asyncio
+async def test_short_run_limits_text_and_keeps_attachments(browser):
+    async with notebook("a") as (bridge, page):
+        run = asyncio.create_task(call(bridge, "run_code_cell", cellId="a"))
+        while not page.waiting:
+            await asyncio.sleep(0.01)
+        await page.end("a", stream("old"), picture(), stream("中" * 50000 + "END"))
+        result = await run
+        data = body(result)
+        assert data["earlier_outputs_omitted"] == 1
+        assert data["outputs"][-1]["text"].endswith("END")
+        assert "earlier characters omitted" in result.content[0].text
+        assert len(result.content[0].text) < RESULT_CHARS + 512
+        assert result.content[1].data == PNG and PNG not in result.content[0].text
+
+
+def test_finished_result_bounds_structured_only_and_multiple_blocks():
+    large = {"outputs": [stream("x" * 50000 + "last")]}
+    original = CallToolResult(content=[], structured_content=large)
+    preview = body(finished_result(original))
+    assert preview["outputs"][0]["text"].endswith("last")
+    assert preview["outputs"][0]["text"].count("x") == RESULT_CHARS - 4
+    assert len(original.structured_content["outputs"][0]["text"][0]) == 50004
+    blocks = [TextContent(text=c * 14000) for c in "abc"]
+    result = finished_result(
+        CallToolResult(content=blocks, structured_content=large, is_error=True)
+    )
+    assert result.is_error and result.structured_content is None
+    assert result.content[-1] == blocks[-1]
+    assert "omitted" in result.content[0].text
+    assert sum(len(b.text) for b in result.content) < RESULT_CHARS + 150
+    short = CallToolResult(content=[TextContent(text="x" * RESULT_CHARS)])
+    assert finished_result(short) is short
+
+
+def test_large_result_keeps_small_rich_text_when_only_the_image_is_large():
+    image = base64.b64encode(b"test" * 10000).decode()
+    output = picture(image)
+    output["data"]["text/html"] = "<b>keep</b>"
+    original = CallToolResult(content=[], structured_content={"outputs": [output]})
+    result = finished_result(original)
+    assert result.content[1].data == image
+    assert body(result)["outputs"][0]["data"]["text/html"] == "<b>keep</b>"
+
+
+@pytest.mark.parametrize("nested", [True, False])
+def test_unrecognized_json_is_still_bounded_and_valid(nested):
+    data = {"message": ("\\" if nested else "a") * 90000 + "last"}
+    text = json.dumps({"outputs": [data]} if nested else data)
+    result = finished_result(CallToolResult(content=[TextContent(text=text)]))
+    assert body(result)["earlier_characters_omitted"] > 0
+    assert "last" in body(result)["tail"]
+    assert len(result.content[0].text) < RESULT_CHARS + 100

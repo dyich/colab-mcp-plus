@@ -14,24 +14,26 @@ MAX_BASE64 = 5_000_000  # Per image. Larger ones are named in the text instead.
 OMITTED_IMAGE = "[earlier image omitted]"
 
 
-def _outputs(payload):
+def cells_with_outputs(payload):
+    """Find each output list, in one run's result or in a list of cells."""
     if isinstance(payload, dict):
         if isinstance(payload.get("outputs"), list):
-            yield from payload["outputs"]
+            yield payload
         payload = payload.get("cells")
     if isinstance(payload, list):
         for cell in payload:
             if isinstance(cell, dict) and isinstance(cell.get("outputs"), list):
-                yield from cell["outputs"]
+                yield cell
 
 
-def _image_fields(payload):
-    for output in _outputs(payload):
-        data = output.get("data") if isinstance(output, dict) else None
-        if isinstance(data, dict):
-            for mime in IMAGE_TYPES:
-                if mime in data and data[mime] != OMITTED_IMAGE:
-                    yield data, mime
+def image_fields(payload):
+    for cell in cells_with_outputs(payload):
+        for output in cell["outputs"]:
+            data = output.get("data") if isinstance(output, dict) else None
+            if isinstance(data, dict):
+                for mime in IMAGE_TYPES:
+                    if mime in data and data[mime] != OMITTED_IMAGE:
+                        yield data, mime
 
 
 def _attach(raw, mime, images):
@@ -54,7 +56,7 @@ def _attach(raw, mime, images):
 def _extract(payload, images):
     """Replace encoded images in the payload with short notes."""
     changed = False
-    for data, mime in _image_fields(payload):
+    for data, mime in image_fields(payload):
         data[mime] = _attach(data[mime], mime, images)
         changed = True
     return changed
@@ -78,7 +80,7 @@ def with_images(result):
         content.append(block)
     if not changed:
         # Some peers only supply structured output. Never modify their original.
-        if not any(_image_fields(result.structured_content)):
+        if not any(image_fields(result.structured_content)):
             return result
         payload = deepcopy(result.structured_content)
         _extract(payload, images)

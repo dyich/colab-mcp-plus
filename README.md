@@ -191,11 +191,15 @@ Run by `cellId` to follow a long job. For example, ask your assistant to make th
 
 Keep the tab and server open. Repeating a run by ID within the same session while it is active returns progress. A client timeout or cancellation does not stop the cell. Use the Colab tab to interrupt it. After a disconnect or restart, tracking may be lost. Use `colab_status` for tracked IDs and `cell_status` to inspect a cell.
 
+A slow tool-list refresh keeps the last known tools and running cells available while the bridge retries. Initial discovery still has a 60-second limit. Colab can reuse the error codes `-32000` and `-32001`. A reply from the tab with one of those codes is reported as a Colab error. A transport disconnect or local timeout leaves the outcome uncertain.
+
 Both `run_code_cell` and `execute_cell` accept `timeout` to change the initial wait by ID. The server option `--call-timeout` (default 240 seconds) applies to ordinary reads, edits and legacy runs by `cellIndex`. Index-based runs support a per-call timeout but have no progress tracking or duplicate protection. Both timeout options accept 1–86,400 whole seconds. Pairing has a separate wait.
 
 ### Output and images
 
-On tabs that support reading outputs, `cell_status` summarizes the latest 4,000 characters and three images. On older tabs, the bridge can return the original result from memory when a tracked run completes. PNG and JPEG figures are sent as MCP image blocks, up to 10 per regular result and 5,000,000 base64 characters per image. SVG and interactive plots are not converted. The 16 MiB WebSocket limit applies **before** summarization. Reduce the displayed output or save large results in the runtime.
+A completed run returns about 20,000 characters of text at most, keeping the newest output. Large results may omit rich formats such as HTML. Use the notebook for the complete output. On tabs that support reading outputs, `cell_status` summarizes the latest 4,000 characters and three images. Older tabs can return the bounded result from memory.
+
+PNG and JPEG figures are separate MCP image blocks, up to 10 per regular result and 5,000,000 base64 characters per image. SVG and interactive plots are not converted. The 64 MiB WebSocket limit applies **before** summarization or local cell selection. Reduce displayed output or save large results in the runtime.
 
 ### Tool compatibility
 
@@ -208,6 +212,8 @@ The client can list all 12 tools before pairing. Check `colab_status` for the op
 | `run_code_cell`, `execute_cell` | Run by `cellId`. On compatible frontends, `execute_cell` also accepts a zero-based `cellIndex`. Supply one identifier. |
 | `cell_status` | Inspect a cell by ID, optionally waiting for a tracked run to finish. |
 | `move_cell`, `delete_cell` | Move or remove a cell by ID |
+
+To read cells 1 through 3, call `get_cells(session="report", cellIndexStart=1, cellIndexEnd=3)`. Bounds are zero-based and inclusive. Either bound can be omitted. A range returns `cells`, `cellIndexStart` and `totalCells`. The bridge selects the range from the tab's full list. Omit both bounds to keep the tab's original response.
 
 Omit `cellIndex` or pass `-1` to append a code or Markdown cell. When Colab requires an index, the bridge reads `get_cells` first. If it cannot determine the position, no edit is sent. An explicit zero-based index skips the lookup. For `move_cell`, `-1` selects the last existing position.
 
@@ -417,7 +423,9 @@ open_colab_browser_connection(session="report", notebook_url="https://colab.rese
 
 会话名可含 1 至 48 个英文字母、数字、下划线或短横线。服务会先校验参数，再打开浏览器或操作单元格。已有的 Colab 链接可使用 `/drive/…` 或 `/github/…/blob/…ipynb` 路径。GitHub 路径可含编码空格、括号和加号。链接会保留数字形式的 `authuser` 及 Drive 链接中有效的 `resourcekey`，请勿公开分享该密钥。
 
-### 在末尾添加单元格
+### 读取和追加单元格
+
+例如，`get_cells(session="report", cellIndexStart=1, cellIndexEnd=3)` 会返回第 2 至第 4 个单元格。索引从 0 开始，包含结束位置，首尾参数可以只给一个。指定范围后会返回 `cells`、`cellIndexStart` 和总数 `totalCells`。服务从页面的完整列表中截取所选范围。省略两个参数则保留原来的返回格式。
 
 添加代码或 Markdown 单元格时，省略 `cellIndex` 或传入 `-1` 就能追加到末尾。如果 Colab 要求明确的位置，服务会先通过 `get_cells` 读取单元格数量。无法确定位置时会停止写入，直接指定从 0 开始的位置可以跳过查询。`move_cell` 的 `-1` 表示移到最后一个已有位置。
 
@@ -433,11 +441,15 @@ open_colab_browser_connection(session="report", notebook_url="https://colab.rese
 
 请保持标签页和服务开启。在同一会话中重复请求运行仍在执行的同一 ID，只会返回进度。客户端超时或取消等待后，代码可以继续执行。要中止代码，请在 Colab 页面操作。断线或服务重启后可能丢失跟踪记录。可用 `colab_status` 查看正在跟踪的 ID，用 `cell_status` 查看单元格。
 
+页面刷新工具列表过慢时，服务保留上次可用的工具和正在跟踪的任务，并重试读取。首次获取工具仍有 60 秒限制。页面返回的 `-32000` 和 `-32001` 会按 Colab 错误报告。真正断线或本地等待超时时，运行结果可能尚无法确认。
+
 按 ID 运行时，`run_code_cell` 和 `execute_cell` 的 `timeout` 参数可调整首次等待时间。启动参数 `--call-timeout` 默认 240 秒，适用于普通读取、编辑和旧版按 `cellIndex` 运行的操作。按索引运行可单独指定 `timeout`，但不支持进度跟踪和防重复运行。两种超时参数都接受 1 至 86,400 的整数秒。配对等待时间单独计算。
 
 ### 输出与图片
 
-如果 Colab 页面支持读取输出，`cell_status` 会摘要返回最近约 4,000 个字符和 3 张图片。较旧的页面不支持读取输出时，服务可在跟踪的任务结束后从内存返回原始结果。PNG 和 JPEG 会作为 MCP 图片直接返回，常规结果最多附 10 张，每张图片的 Base64 编码上限为 5,000,000 个字符。SVG 和交互式图表不转换。单条 WebSocket 入站消息的 16 MiB 上限在摘要处理前生效，输出太大时请减少显示内容，或将结果保存到运行时文件。
+运行完成后直接返回的结果最多保留约 20,000 个字符，优先保留最新输出。过长时可能省略 HTML 等富文本，完整内容请在笔记本中查看。如果 Colab 页面支持读取输出，`cell_status` 会摘要返回最近约 4,000 个字符和 3 张图片。较旧的页面不支持读取输出时，服务可从内存返回已限制长度的运行结果。
+
+PNG 和 JPEG 会作为 MCP 图片单独返回，常规结果最多附 10 张，每张图片的 Base64 编码上限为 5,000,000 个字符。SVG 和交互式图表不转换。单条 WebSocket 入站消息的 64 MiB 上限在摘要和截取单元格范围之前生效。输出太大时请减少显示内容，或将结果保存到运行时文件。
 
 ### 常见问题
 

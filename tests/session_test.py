@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import websockets
-from mcp import MCPError
+from mcp import ConnectionClosedError, MCPError, RequestTimeoutError
 from mcp_types import CallToolRequestParams, CallToolResult, TextContent
 
 from colab_mcp.session import Bridge, notebook_target
@@ -543,6 +543,9 @@ async def test_handshake_and_tool_discovery_appear_as_distinct_phases(browser):
 @pytest.mark.parametrize(
     "name,args,field",
     [
+        ("get_cells", {"cellIndexStart": -1}, "cellIndexStart"),
+        ("get_cells", {"cellIndexEnd": 1.5}, "cellIndexEnd"),
+        ("get_cells", {"cellIndexStart": 2, "cellIndexEnd": 1}, "cellIndexStart"),
         (OPEN, {"mode": "existing"}, "mode"),
         (OPEN, {"session": []}, "session"),
         (OPEN, {"session": {}}, "session"),
@@ -571,6 +574,83 @@ async def test_reject_invalid_arguments_before_side_effects(browser, name, args,
         assert "secret-value" not in response.model_dump_json()
         assert not bridge.sessions
         browser.assert_not_called()
+
+
+@pytest.mark.parametrize("structured", [False, True])
+async def test_ranges_are_inclusive_and_do_not_change_full_reads(browser, structured):
+    cells = [{"id": str(i)} for i in range(4)]
+    result = CallToolResult(
+        content=[] if structured else [TextContent(text=json.dumps(cells))],
+        structured_content={"cells": cells} if structured else None,
+    )
+    async with Bridge() as bridge:
+        await call(bridge, OPEN)
+        book = bridge.sessions["default"]
+        async with tab(book, offered=[tool("get_cells")]):
+            rpc = book.client.call_tool = AsyncMock(return_value=result)
+            assert await call(bridge, "get_cells") is result
+            for args, expected in [
+                ({"cellIndexStart": 1, "cellIndexEnd": 2}, cells[1:3]),
+                ({"cellIndexEnd": 0}, cells[:1]),
+                ({"cellIndexStart": 2}, cells[2:]),
+                ({"cellIndexStart": 6}, []),
+            ]:
+                response = await call(bridge, "get_cells", **args)
+                data = json.loads(response.content[0].text)
+                assert data == {
+                    "cells": expected,
+                    "cellIndexStart": args.get("cellIndexStart", 0),
+                    "totalCells": 4,
+                }
+                if structured:
+                    assert response.structured_content == data
+                assert rpc.await_args.args == ("get_cells", {})
+            rpc.return_value = CallToolResult(content=[TextContent(text="bad list")])
+            assert (await call(bridge, "get_cells", cellIndexStart=0)).is_error
+            rpc.return_value = CallToolResult(content=[], is_error=True)
+            assert await call(bridge, "get_cells", cellIndexEnd=1) is rpc.return_value
+
+
+@pytest.mark.parametrize("withdraw", [True, False])
+async def test_slow_refresh_keeps_tools_and_does_not_replay_the_run(
+    browser, monkeypatch, withdraw
+):
+    async with asyncio.timeout(10), Bridge() as bridge:
+        await call(bridge, OPEN)
+        book = bridge.sessions["default"]
+        async with tab(book) as ws:
+            monkeypatch.setattr("colab_mcp.session.TOOL_LIST_TIMEOUT", 0.1)
+            monkeypatch.setattr("colab_mcp.session.TOOL_DISCOVERY_TIMEOUT", 0.3)
+            pending = asyncio.create_task(call(bridge, "run_code_cell", cellId="abc"))
+            run = await read(ws, "tools/call")
+            await ws.send(
+                json.dumps(
+                    {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+                )
+            )
+            await read(ws, "tools/list")  # No reply. Wait for the next discovery round.
+            while True:
+                retry = json.loads(await ws.recv())
+                if retry["method"] == "tools/list":
+                    break
+                assert retry["method"] == "notifications/cancelled"
+            assert (
+                book.connected
+                and book.runs["abc"].active
+                and "run_code_cell" in book.tools
+            )
+            offered = [tool("get_cells")]
+            if not withdraw:
+                offered.append(tool("run_code_cell", "cellId"))
+            await respond(ws, retry, {"tools": offered})
+            while "get_cells" not in book.tools:
+                await asyncio.sleep(0.01)
+            await respond(ws, run, {"content": [{"type": "text", "text": "done"}]})
+            if withdraw:
+                # SDK 2.4 checks the schema of a tool removed during the call.
+                await respond(ws, await read(ws, "tools/list"), {"tools": offered})
+            assert (await pending).content[0].text == "done"
+            assert book.connected and not book.runs["abc"].active
 
 
 async def test_explicit_reopen_of_saved_link_only_once(browser):
@@ -628,7 +708,8 @@ async def test_empty_tool_list_releases_listener_and_waiter(browser, monkeypatch
         browser.assert_called_once()
 
 
-async def test_remote_error_is_actionable_without_credentials(browser):
+@pytest.mark.parametrize("code", [-32602, -32000, -32001])
+async def test_remote_error_is_actionable_without_credentials(browser, code):
     async with Bridge() as bridge:
         await call(bridge, OPEN)
         notebook = bridge.sessions["default"]
@@ -644,7 +725,7 @@ async def test_remote_error_is_actionable_without_credentials(browser):
                         "jsonrpc": "2.0",
                         "id": request["id"],
                         "error": {
-                            "code": -32602,
+                            "code": code,
                             "message": "Missing cell\n" + notebook.socket.token,
                             "data": {"detail": "private"},
                         },
@@ -652,7 +733,8 @@ async def test_remote_error_is_actionable_without_credentials(browser):
                 )
             )
             result = await asyncio.wait_for(task, 5)
-            assert result.is_error and result.structured_content["code"] == -32602
+            assert result.is_error and result.structured_content["code"] == code
+            assert notebook.runs["abc"].failed
             assert "Missing cell" in result.content[0].text
             assert "may have completed" not in result.content[0].text
             assert "private" not in result.model_dump_json()
@@ -668,8 +750,8 @@ async def test_timeout_and_disconnect_do_not_retry(browser):
         async with tab(notebook):
             rpc = AsyncMock(
                 side_effect=[
-                    MCPError(code=REQUEST_TIMEOUT, message="timed out"),
-                    MCPError(code=CONNECTION_CLOSED, message="closed"),
+                    RequestTimeoutError(code=REQUEST_TIMEOUT, message="timed out"),
+                    ConnectionClosedError(code=CONNECTION_CLOSED, message="closed"),
                 ]
             )
             notebook.client.call_tool = rpc
@@ -682,6 +764,7 @@ async def test_timeout_and_disconnect_do_not_retry(browser):
                 "run_code_cell", {"cellId": "abc"}, read_timeout_seconds=86400
             )
             assert rpc.await_count == 2
+            assert not notebook.runs["abc"].failed
             assert "1200s" in timed.content[0].text
             assert "connection closed" in closed.content[0].text
             assert all(

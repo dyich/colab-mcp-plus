@@ -38,6 +38,8 @@ logger = logging.getLogger(__name__)
 COLAB = "https://colab.research.google.com"
 COLAB_ALT_DOMAIN = "https://colab.google.com"
 SCRATCH_PATH = "/notebooks/empty.ipynb"
+# A larger message ends the connection. Only a paired tab on this computer can send one.
+MAX_MESSAGE = 64 * 1024 * 1024
 
 
 class ColabWebSocketServer:
@@ -139,7 +141,7 @@ class ColabWebSocketServer:
             subprotocols=["mcp"],
             origins=[COLAB, COLAB_ALT_DOMAIN],
             process_request=self._validate_authorization,
-            max_size=16 * 1024 * 1024,
+            max_size=MAX_MESSAGE,
             close_timeout=3,
         )
         self.port = self._server.sockets[0].getsockname()[1]

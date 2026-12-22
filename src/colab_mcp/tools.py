@@ -82,7 +82,23 @@ TOOLS = {
             "Check readiness, sessions and the tools reported by the selected Colab tab.",
         ),
         tool(CLOSE, "Close a local bridge. The Colab runtime may keep running."),
-        tool("get_cells", "Read notebook cells and their IDs if available."),
+        tool(
+            "get_cells",
+            "Read notebook cells and their IDs if available. "
+            "Give a range to read part of a large notebook.",
+            {
+                "cellIndexStart": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "First cell to return, counting from 0.",
+                },
+                "cellIndexEnd": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Last cell to return, included. Defaults to the last cell.",
+                },
+            },
+        ),
         tool(
             "add_code_cell",
             "Insert a code cell without running it. Default position is the end.",
@@ -170,4 +186,8 @@ def argument_error(name, args):
         return f"Invalid {key}. Expected {rule} {problem.validator_value}."
     if name == "execute_cell" and ("cellId" in args) == ("cellIndex" in args):
         return "Supply exactly one cellId or cellIndex."
+    if name == "get_cells" and args.get("cellIndexStart", 0) > args.get(
+        "cellIndexEnd", float("inf")
+    ):
+        return "cellIndexStart must not be greater than cellIndexEnd."
     return None
